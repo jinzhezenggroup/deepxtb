@@ -1,0 +1,90 @@
+"""DeepXTB-SC-DPA4 public Python API.
+
+Public objects validate charge/multiplicity semantics and expose the
+differentiable correction model. The research-only native callback bridge is
+available explicitly as :class:`NativeSCCBridge` and never changes the
+released xTBloom package.
+"""
+
+from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
+from .calculator import DeepXTBCalculator, DeepXTBResult
+from .dataset import (
+    AtomicEnergyOffsetFit,
+    FeatureSet,
+    build_and_write_dataset,
+    build_training_frame,
+    build_training_frames,
+    fit_atomic_energy_offsets,
+    write_training_frames,
+)
+from .descriptor import PDMDescriptor, make_charge_spin_descriptor
+from .force import compute_frozen_correction_force
+from .geometry import radial_feature_dim, radial_geometry_features
+from .implicit import ImplicitAdjointResult, implicit_adjoint_gradients
+from .model import CorrectionResult, DeepXTBDPA4Model
+from .native_bridge import (
+    DifferentiableSCCBatchResult,
+    DifferentiableSCCResult,
+    NativeSCCBridge,
+)
+from .state import ChargeSpinCondition, validate_electronic_state
+from .toy import ToyBackend
+from .training import (
+    TrainingBatch,
+    TrainingFrame,
+    collate_training_frames,
+    correction_loss,
+    load_training_frame,
+    load_training_frames,
+    predict_energy_force,
+    save_training_frame,
+    scc_train_batch_step,
+    scc_train_step,
+    scc_train_step_implicit,
+    train_step,
+)
+
+__all__ = [
+    "BackendResult",
+    "AtomicEnergyOffsetFit",
+    "ChargeSpinCondition",
+    "CorrectionResult",
+    "DifferentiableSCCBatchResult",
+    "DifferentiableSCCResult",
+    "DeepXTBCalculator",
+    "DeepXTBDPA4Model",
+    "DeepXTBResult",
+    "FeatureSet",
+    "ImplicitAdjointResult",
+    "PDMDescriptor",
+    "NativeSCCBridge",
+    "SCCBridge",
+    "StructureInput",
+    "ToyBackend",
+    "TrainingBatch",
+    "TrainingFrame",
+    "XTBloomBackend",
+    "build_and_write_dataset",
+    "build_training_frame",
+    "build_training_frames",
+    "collate_training_frames",
+    "compute_frozen_correction_force",
+    "correction_loss",
+    "fit_atomic_energy_offsets",
+    "load_training_frame",
+    "load_training_frames",
+    "make_charge_spin_descriptor",
+    "implicit_adjoint_gradients",
+    "predict_energy_force",
+    "radial_feature_dim",
+    "radial_geometry_features",
+    "save_training_frame",
+    "scc_train_batch_step",
+    "scc_train_step",
+    "scc_train_step_implicit",
+    "train_step",
+    "validate_electronic_state",
+    "write_training_frames",
+]
+
+__version__ = "0.1.0.dev0"

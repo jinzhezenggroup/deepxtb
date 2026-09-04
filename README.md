@@ -1,0 +1,308 @@
+# DeepXTB
+
+DeepXTB-SC-DPA4 的本地开发骨架。
+
+本项目以 xTBloom 为 SCC/GFN-xTB 后端，借鉴 DeepMD-kit DPA4/SeZM 的几何表示和条件 fitting，学习相对于 xTBloom 的神经网络能量修正。接口显式支持总电荷 `charge` 和自选自旋多重度 `multiplicity`。
+
+当前仓库处于本地研究实现阶段。严格 SCC 的 native callback、Python/PyTorch
+bridge，以及隔离副本 `/home/jzzeng/codes/xtbloom-deepxtb` 中的真正 CUDA
+device-side evaluator 均已跑通：支持 unrestricted alpha/beta Hamiltonian 势
+注入、变分能量修正、CUDA context-owned 权重上传和固定拓扑 SCC graph。完整
+DeepATB 108-function eigenspectrum descriptor、任意 DPA4 ghost-atom shell
+tensor 和完整 Pulay 力仍属于后续扩展，因此当前 device evaluator 采用明确的
+native-shell diagonal projection 约束，而不是宣称数值上等同于完整 DeepATB。
+
+在没有原生 xTBloom wheel 时，可用 `radial_geometry_features` 生成一个可微的
+径向参考几何表示，并用 `ToyBackend` 检查 calculator/电荷自旋接口；这两者只是
+开发夹具，不替代最终的 DPA4/SeZM 和 xTBloom SCC bridge。
+
+```python
+from deepxtb import ChargeSpinCondition
+
+state = ChargeSpinCondition(charge=-1.0, multiplicity=2)
+assert state.uhf == 1
+assert state.spin_channels == 2
+```
+
+隔离 native bridge 的研究用调用方式如下（需先构建 shared
+`xtbloom-deepxtb`，并让 `model.electronic_dim` 等于两倍投影宽度）：
+
+```python
+from deepxtb import DeepXTBDPA4Model, NativeSCCBridge, XTBloomBackend
+
+# Recommended fixed DeepATB projection: 108 orbitals/atom, charge+spin = 216 dims.
+model = DeepXTBDPA4Model(geometry_dim=19, electronic_dim=216, hidden_dim=128)
+bridge = NativeSCCBridge(model, projection_mode="deeptab", force_mode="native")
+backend = XTBloomBackend(sc_bridge=bridge)
+```
+
+要启用真正的 CUDA device-side SCC（不进入 Python callback），使用受限的
+native-shell 模式：
+
+```python
+model = DeepXTBDPA4Model(geometry_dim=19, electronic_dim=2, hidden_dim=128).double()
+bridge = NativeSCCBridge(model, native_backend="cuda-device")
+backend = XTBloomBackend(sc_bridge=bridge)
+```
+
+该路径支持总电荷和多重度条件，并在 CUDA SCC graph 中直接完成 NN 势/能量；
+目前 `electronic_dim // 2 <= 32`，且使用内置径向几何 evaluator。
+
+若已有本地 DPA4/SeZR 几何 backbone，可通过 `geometry_builder` 注入，而不需要
+修改或发布 `deepmd-kit`。callable 接收 `(atomic_numbers, positions)` 的
+`(batch, natom, ...)` PyTorch tensor，并返回 `(batch, natom, geometry_dim)`；
+在 `force_mode="native"` 下该返回值必须保持对坐标可微：
+
+```python
+bridge = NativeSCCBridge(
+    model,
+    geometry_builder=my_dpa4_geometry_builder,
+    projection_mode="deeptab",
+    force_mode="native",
+)
+```
+
+训练阶段可以先使用 xTBloom 生成基线，再将参考值减去基线形成 `ΔE` 和
+`ΔF` 标签。`TrainingFrame` / `collate_training_frames` 支持不同原子数、
+`charge`/`multiplicity` 条件和可选 feature Jacobian；`train_step` 同时优化
+能量与力损失，`DeepXTBDPA4Model.save/load` 保存完整结构参数和 dtype：
+
+```python
+from deepxtb import (
+    ChargeSpinCondition,
+    DeepXTBDPA4Model,
+    TrainingFrame,
+    collate_training_frames,
+    load_training_frame,
+    save_training_frame,
+    train_step,
+)
+
+frame = TrainingFrame(
+    atomic_numbers=atomic_numbers,
+    geometry_features=geometry_features,
+    electronic_features=electronic_features,
+    condition=ChargeSpinCondition(charge=-1, multiplicity=2),
+    energy=delta_energy,
+    forces=delta_forces,
+    electronic_jacobian=grad_vx,
+)
+save_training_frame(frame, "dataset/frame-000001.npz")
+frame = load_training_frame("dataset/frame-000001.npz")
+batch = collate_training_frames([frame])
+optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-4)
+metrics = train_step(model, batch, optimizer, force_weight=0.1)
+model.save("deepxtb-sc-dpa4.pt")
+```
+
+`.npz` frame 文件只允许数值数组并以 `allow_pickle=False` 读取；必需字段是
+`atomic_numbers`、`geometry_features`、`electronic_features`、`charge`、
+`multiplicity`、`energy`，可选字段是 `forces`、`geometry_jacobian` 和
+`electronic_jacobian`。
+
+这里的 `energy`/`forces` 是相对于 xTBloom 的修正标签，不是高层级总能量和总力；
+几何或电子 Jacobian 仍需由数据生成阶段保存。没有 Jacobian 时可以做能量训练，
+但不能从预计算特征恢复解析力。
+
+如果参考数据带有 DeepMD 一类的元素能量零点，先在同一批构型上运行 xTBloom
+基线，再用元素计数矩阵做最小二乘拟合。返回的偏置可以直接初始化
+`model.element_constants`，网络随后只需学习环境相关的剩余修正：
+
+```python
+from deepxtb import fit_atomic_energy_offsets
+
+fit = fit_atomic_energy_offsets(
+    [frame.atomic_numbers for frame in frames],
+    reference_energies,
+    baseline_energies,
+)
+with torch.no_grad():
+    model.element_constants.zero_()
+    for atomic_number, offset in fit.as_dict().items():
+        model.element_constants[atomic_number] = offset
+print(fit.rms_before, fit.rms_after, fit.rank)
+```
+
+`fit_atomic_energy_offsets` 拟合的是 `reference - baseline`，不额外加入截距；
+这样零点定义与逐原子能量表一致。秩不足时 NumPy 返回最小范数解，同时通过
+`fit.rank` 暴露组成数据是否足以唯一确定各元素偏置。
+
+预计算特征训练只是可选的预训练/诊断路径。最终的端到端 SCC 训练通过 native
+bridge 在每轮 SCC 中实时调用 NN，并将收敛后的完整校正能量连接回 PyTorch：
+
+```python
+import torch
+
+from deepxtb import StructureInput, scc_train_step
+
+optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-5)
+structure = StructureInput(numbers, positions, charge=-1, multiplicity=2)
+metrics = scc_train_step(
+    model,
+    bridge,
+    structure,
+    target_energy=reference_total_energy,
+    target_forces=reference_total_forces,  # optional; requests SCC finite differences
+    optimizer=optimizer,
+    backend=backend,
+)
+```
+
+`self_consistent_torch` 返回的能量数值与 xTBloom native corrected SCC 结果相同，
+但梯度来自最终收敛密度上的 `E_NN` 图，因此 `loss.backward()` 会更新 NN 参数。
+默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
+`6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
+`force_mode="native"` 后可使用下一段的解析 callback 导数。
+
+对于多个不同原子数的体系，可以使用 `self_consistent_torch_batch` 和
+`scc_train_batch_step`。它们不会向 xTBloom 填充虚假 padding 原子，而是逐体系
+执行 native SCC、在 PyTorch 中合并能量图，并将力补齐到 `max_atoms` 后用 mask
+计算损失。`native_backend="cuda-device"` 时，每个成员的 SCC 数值阶段由
+CUDA device-side evaluator 执行；Python 层的 batch API 仍以 ragged 成员为单位
+合并训练图。
+
+`NativeSCCBridge` 现在允许 NN 模型位于 CUDA：小型密度/投影张量在 callback 中
+搬到 GPU 计算，再将 alpha/beta 势复制回 CPU native SCC。设置
+`native_backend="cuda-host-staged"` 时，隔离 xTBloom 还会接受 CUDA context
+上的 callback，并在同步调用中显式切换到 context-owned CPU SCC cache；这是一条
+可验证的 CUDA-model/CPU-SCC correctness prototype，异步 CUDA enqueue 会明确拒绝。
+若需要完全不经过 Python callback 的路径，应设置
+`native_backend="cuda-device"`。该模式把扁平 checkpoint 上传到 CUDA context
+的 device arena，并在 SCC graph 内计算描述符、势和 NN 能量；当前限制为
+native-shell diagonal projection，`electronic_dim // 2 <= 32`，且使用内置径向
+几何特征。
+
+当前 device-side evaluator 的力输出尚未包含 NN 的显式几何/Pulay 导数；若要
+训练或请求严格解析 NN 力，请使用 `cuda-host-staged`/CPU callback 路径。device
+模式请求力时可将 `force_mode="finite_difference"`，这会对完整 device-side
+校正 SCC 能量做中心差分。
+
+当 `force_mode="native"` 且请求 `self_consistent_torch(..., request_forces=True)`
+时，bridge 使用几何分支和 AO/projection overlap 导数构造可反传的解析力，避免
+`6 * natom` 中心差分。该解析路径需要 geometry builder 对坐标保持 autograd
+连接；不满足时应使用 `force_mode="finite_difference"`。
+
+`finite_difference` 会对完整校正后的 SCC 总能量做中心差分，包含 SCC 响应，
+但速度较慢。`projection_mode="deeptab"` 使用固定的 108-function-per-atom
+DeepATB basis；`projection_mode="native-shell"` 保留旧的小维度 shell-aware
+兼容路径。
+
+隔离 xTBloom 的 callback 几何缓存按请求懒加载：仅能量/SCC 势训练不会生成
+AO/projection 坐标 Jacobian，只有 native force 请求才启用这些导数缓存。
+`force_mode="native"` 会通过隔离 xTBloom 的 force callback 加入 NN 几何分支
+和 native AO overlap projection 的显式导数；这条路径现在标记为严格 NN 力。
+若使用真正的 DPA4 外部 ghost-atom 投影张量，还需要把对应的 shell/Pulay
+导数接入同一 callback。
+`force_mode="native"` 返回 xTBloom 原生 stationary force 加上当前
+shell-aware overlap projection 的 NN 几何/投影修正，已用于本地严格力回归。
+解析 DPA4 外部 ghost-atom shell projection、完整 Pulay/Lagrangian force 和
+通用 `implicit_adjoint_gradients` 和 `scc_train_step_implicit` 已经实现
+CP-SCF 的线性代数和优化器接缝。它们要求后端提供收敛残差函数；当前 xTBloom
+native CUDA loop 尚未暴露 residual/Jacobian matvec，因此不会伪装成完整 native
+CP-SCF，缺少该 seam 时会显式报错。
+
+`self_consistent_torch` 返回的 `state` 是最终 callback 密度的可微 leaf；后端若能
+提供同形状的 `residual_fn(state)`，可以直接写：
+
+```python
+from deepxtb import scc_train_step_implicit
+
+metrics = scc_train_step_implicit(
+    model, bridge, structure, target_energy, optimizer,
+    residual_fn=my_scc_residual,
+)
+```
+
+当前 host-staged xTBloom 只导出 state，不导出 residual/Jacobian，因此这段接口
+用于接入后续 device CP-SCF 实现；没有 residual 时会明确抛出错误。
+
+详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
+隔离目录和保密边界见 [ISOLATION.md](ISOLATION.md)。
+
+隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
+
+```bash
+cmake -S /home/jzzeng/codes/xtbloom-deepxtb \
+  -B /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared \
+  -DBUILD_SHARED_LIBS=ON \
+  -DXTBLOOM_ENABLE_CUDA=OFF \
+  -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
+  -DXTBLOOM_BUILD_TESTS=OFF \
+  -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=ON \
+  -DXTBLOOM_CPU_LINALG_LIBRARY=/home/jzzeng/miniconda3/lib/python3.13/site-packages/scipy_openblas32/lib/libscipy_openblas.so
+cmake --build /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared -j2
+/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/xtbloom_external_energy_callback_smoke
+/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/xtbloom_external_energy_projection_basis_smoke
+```
+
+本地检查：
+
+```bash
+python -m pytest -q
+ruff check deepxtb tests
+```
+
+DeepMD-kit 的非周期小分子示例可以用隔离 smoke test 做 device-side SCC
+回归；原始 `../deepmd-kit` 数据不会被写入。脚本将 DeepMD 的 Å/eV 数据转换为
+xTBloom 的 bohr/Hartree，并根据中性体系电子数选择最小合法多重度（奇数电子
+体系为 doublet）：
+
+```bash
+srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
+  --time=00:10:00 bash -lc \
+  'LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:$LD_LIBRARY_PATH \
+   PYTHONPATH=/home/jzzeng/codes/deepxtb \
+   python /home/jzzeng/codes/deepxtb/tools/test_deepmd_nopbc.py \
+   --library \
+   /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so'
+```
+
+默认零权重模型用于验证 device evaluator 与 baseline 的数值一致性；加上
+`--nonzero-model` 可用固定小幅随机模型验证 NN 修正确实注入 SCC。该数据没有
+总电荷/多重度字段，且参考能量包含 DeepMD 的能量零点，因此 smoke test 不把
+参考能量与未训练的 xTB/DeepXTB 能量直接当作精度指标。
+
+训练链路另有独立的两步 ragged-batch smoke test。它默认先对 C/H/O 三种组成的
+代表帧做元素能量零点最小二乘拟合，再使用 CPU native callback
+保持 PyTorch 计算图，包含解析几何/overlap 投影力，并检查梯度与参数更新：
+
+```bash
+PYTHONPATH=/home/jzzeng/codes/deepxtb \
+LD_LIBRARY_PATH=/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared:$LD_LIBRARY_PATH \
+python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py
+```
+
+`cuda-device` 现在支持 energy 训练，以及不依赖坐标位移的 device-resident
+解析 NN 力（`dE/dS` 注入现有 H0/Pulay/integral reverse，几何分支直接累加到
+stationary gradient）。force objective 的参数-力混合导数目前仍保留完整 SCC
+中心差分训练 fallback（每个结构额外需要 `6 * natom` 次 SCC），以保证训练梯度
+正确且可回归；推理/serving 的 `force_mode="native"` 不做任何位移。需要更快的
+解析 callback 力时，可使用 CPU 或 `cuda-host-staged`。CUDA SCC + host-staged
+训练可在 Slurm GPU 上改用 CUDA shared library：
+
+```bash
+srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
+  --time=00:10:00 bash -lc \
+  'PYTHONPATH=/home/jzzeng/codes/deepxtb \
+   LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
+   python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py \
+   --native-backend cuda-host-staged \
+   --library /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so'
+```
+
+若只训练能量，可直接让 SCC 和参数梯度都走 device-side evaluator：
+
+```bash
+srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
+  --time=00:10:00 bash -lc \
+  'PYTHONPATH=/home/jzzeng/codes/deepxtb \
+   LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
+   python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py \
+   --native-backend cuda-device \
+   --library /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so \
+   --steps 2'
+```
+
+如需在 device-side 路径训练力，在同一命令追加 `--force-training`；训练会启用
+完整 SCC 中心差分 stencil 作为混合二阶导 fallback，适合小分子 correctness
+smoke test。直接推理解析力则使用 `force_mode="native"`。
