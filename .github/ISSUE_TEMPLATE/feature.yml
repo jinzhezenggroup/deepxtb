@@ -1,0 +1,101 @@
+name: Feature / research task
+
+description: Propose a new capability, experiment, refactor, performance task, or research hypothesis with a bounded acceptance contract.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing roadmap and implementation issues first. Prefer extending an existing scoped issue when it already owns the behavior. One issue may be delivered through multiple reviewable PR slices.
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome / goal
+      description: What concrete capability, experiment, or repository outcome should exist when this issue is complete?
+      placeholder: Describe the end state, not only the implementation idea.
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation and evidence
+      description: Why is this needed? Include source-code evidence, scientific motivation, measured bottlenecks, literature, or user workflow evidence as appropriate.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Bounded implementation scope
+      description: Define the smallest coherent implementation or experiment. Large issues may name Slice A/B/C rather than creating artificial sub-issues.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Use testable or measurable completion criteria. Negative research results are acceptable when the planned experiment is completed honestly.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: validation
+    attributes:
+      label: Scientific / numerical validation plan
+      description: Match evidence to the claim. Consider unit tests, identities/invariances, independent oracles, multi-step finite differences, native SCC evidence, and end-to-end training/evaluation. Pure tooling/refactor work may state the corresponding non-regression checks instead.
+      placeholder: |
+        Unit/regression:
+        Mathematical/physical checks:
+        Independent reference:
+        Numerical convergence / finite differences:
+        Native CPU/CUDA:
+        Training/evaluation protocol:
+    validations:
+      required: true
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies and coordination
+      description: List hard prerequisites, parent roadmap items, consumers, or parallel work. Distinguish a true blocker from work that can start independently.
+      placeholder: "Parent: #...; hard dependency: #...; related: #..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-goals / capability boundary
+      description: State what this issue will not claim or implement.
+      placeholder: No CUDA support, no complete DPA4 claim, no periodic systems, no accuracy superiority claim, etc.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducibility
+    attributes:
+      label: Reproducibility / provenance requirements
+      description: For experiments or performance work, state what identities should be retained (data split, seed, model/config, library/source hashes, hardware, raw samples, etc.). Leave concise for ordinary software features.
+      placeholder: Dataset/split, source commit, dependency identity, model config, hardware, seed, metrics, raw evidence.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Filing checks
+      options:
+        - label: I searched existing DeepXTB issues and am not duplicating a task that already owns this outcome.
+          required: true
+        - label: The acceptance criteria distinguish implemented behavior from unsupported or not-yet-validated capabilities.
+          required: true
