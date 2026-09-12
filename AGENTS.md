@@ -9,7 +9,13 @@ DeepXTB is a research codebase for self-consistent machine-learned corrections
 to xTBloom. Scientific correctness, explicit capability boundaries, and
 reproducibility take priority over making a prototype appear complete.
 
-Before changing architecture or scientific semantics, read `README.md`,
+`CONTRIBUTING.md` is the repository-wide contribution workflow and is mandatory
+reading before material development work. Follow its branch/commit conventions,
+PR-slice rules, `Refs` versus `Closes` semantics, validation-status language,
+and scope/capability boundaries. This `AGENTS.md` adds agent-specific operating
+requirements; it does not replace or duplicate the shared contribution guide.
+
+Before changing architecture or scientific semantics, also read `README.md`,
 `DESIGN.md`, and `ISOLATION.md`. Do not publish, overwrite, or silently depend
 on unpublished modifications from sibling xTBloom or deepmd-kit worktrees.
 GitHub `main` and the active issue are the source of truth for repository work.
@@ -18,15 +24,17 @@ GitHub `main` and the active issue are the source of truth for repository work.
 
 Before material work:
 
-1. Read the active leaf issue, its roadmap/tracker, direct prerequisites, and
+1. Read `CONTRIBUTING.md` and apply its contribution and validation rules to the
+   task and eventual PR.
+2. Read the active leaf issue, its roadmap/tracker, direct prerequisites, and
    any issue that blocks the requested acceptance criteria.
-2. Recheck current `main`, relevant open pull requests, and the files that own
+3. Recheck current `main`, relevant open pull requests, and the files that own
    the behavior being changed. Do not implement from archived issue claims or
    unpushed local work.
-3. Record the intended scope, acceptance criteria, and validation plan.
-4. Create a dedicated branch for the issue or PR slice. Keep unrelated changes
+4. Record the intended scope, acceptance criteria, and validation plan.
+5. Create a dedicated branch for the issue or PR slice. Keep unrelated changes
    out of the branch.
-5. If a task is too large for one reviewable PR, keep one issue and split the
+6. If a task is too large for one reviewable PR, keep one issue and split the
    implementation into named slices (for example `A`, `A1`, `B`). State which
    acceptance items each slice does and does not satisfy.
 
