@@ -1,0 +1,122 @@
+name: Bug / scientific correctness
+
+description: Report a reproducible software, numerical, convergence, derivative, data-integrity, or interface defect.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing a new one. DeepXTB is research software: distinguish observed behavior from scientific claims, and report unavailable validation as `NOT RUN` or `UNAVAILABLE` rather than guessing.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong, and why does it matter?
+      placeholder: Describe the defect and its impact on software behavior or scientific correctness.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction / evidence
+      description: Give the smallest reproducible example, command, traceback, numerical counterexample, or source location you have.
+      placeholder: |
+        Commands/code:
+        Observed output:
+        Relevant commit/library/config identity:
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: State the behavior or scientific contract you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: State what actually happened, including failures, convergence status, and whether values were finite but invalid.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed bounded scope
+      description: If known, describe the smallest fix or investigation that should own this issue. Avoid bundling unrelated cleanup.
+      placeholder: A focused fix, regression test, or investigation boundary.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable conditions that would make the issue complete.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: scientific_validation
+    attributes:
+      label: Scientific / numerical validation expected
+      description: For scientific or derivative claims, state the evidence needed. Examples include invariances, independent references, multi-step finite differences, native SCC runs, or end-to-end evaluation. For a pure software bug, explain the regression test instead.
+      placeholder: |
+        Unit/regression:
+        Independent oracle or identity:
+        Finite-difference / convergence study:
+        Native CPU/CUDA evidence:
+        Not applicable / unavailable:
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and provenance
+      description: Record what you actually used. Do not claim a backend or native library was tested if it was not.
+      placeholder: |
+        DeepXTB commit:
+        Python / PyTorch / NumPy:
+        xTBloom library source/build identity, if applicable:
+        CPU/GPU/backend:
+        Relevant configuration:
+    validations:
+      required: false
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Related issues / dependencies
+      description: Link existing blockers, parent roadmap items, or related work when known.
+      placeholder: "Refs #...; blocked by #..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-goals
+      description: State what this issue should not be interpreted as implementing or validating.
+      placeholder: CUDA, DPA4, periodic systems, performance claims, broader refactors, etc.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Filing checks
+      options:
+        - label: I searched existing DeepXTB issues for duplicates or an existing owner of this behavior.
+          required: true
+        - label: I have not presented `SKIP`, `NOT RUN`, or `UNAVAILABLE` evidence as a passing validation result.
+          required: true
