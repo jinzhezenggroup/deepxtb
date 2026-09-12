@@ -28,9 +28,12 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install project and development dependencies
-        run: python -m pip install -e '.[dev]'
+        # Use a normal wheel-style install so the import check below validates
+        # package metadata/content rather than pointing back to the checkout.
+        run: python -m pip install '.[dev]'
 
       - name: Ruff
         run: ruff check deepxtb tests
