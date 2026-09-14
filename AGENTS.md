@@ -15,6 +15,16 @@ PR-slice rules, `Refs` versus `Closes` semantics, validation-status language,
 and scope/capability boundaries. This `AGENTS.md` adds agent-specific operating
 requirements; it does not replace or duplicate the shared contribution guide.
 
+## Optional local developer overlay
+
+Before configuring or managing the environment, or running or testing code, AI
+MUST read `AGENTS.local.md` at the repository root if it exists. That file
+contains developer-specific personal requirements, is intentionally local-only,
+and MUST NOT be committed or pushed. Other developers may omit, modify, or
+remove their own copy. It supplements this file and cannot weaken or override
+repository rules, higher-priority instructions, or required scientific
+validation.
+
 Before changing architecture or scientific semantics, also read `README.md`,
 `DESIGN.md`, and `ISOLATION.md`. Do not publish, overwrite, or silently depend
 on unpublished modifications from sibling xTBloom or deepmd-kit worktrees.
