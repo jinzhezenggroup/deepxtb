@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -9,9 +11,12 @@ import pytest
 import torch
 
 from deepxtb import (
+    BackendResult,
     DeepXTBCalculator,
     DeepXTBDPA4Model,
+    DifferentiableSCCResult,
     NativeSCCBridge,
+    SCCValidationError,
     StructureInput,
     XTBloomBackend,
     radial_geometry_features,
@@ -63,6 +68,8 @@ def test_xtbloom_public_adapter_maps_charge_spin_and_result(monkeypatch) -> None
     assert kwargs["multiplicity"] == 3
     assert kwargs["backend"] == "cpu"
     assert result.metadata["scc_converged"] is True
+    assert result.metadata["scc_validation"] == "strict"
+    assert result.metadata["scc_valid"] is True
 
 
 @pytest.mark.skipif(
@@ -611,3 +618,528 @@ def test_native_cuda_nn_staging_with_cpu_scc() -> None:
         and parameter.grad.abs().sum() > 0
         for parameter in model.parameters()
     )
+
+
+class _FakeNativeLibrary:
+    """Write deterministic result buffers for bridge validation tests."""
+
+    def __init__(
+        self,
+        atom_count: int,
+        *,
+        overall_status: int = 0,
+        per_system_status: int = 0,
+        converged: int = 1,
+        iterations: int = 4,
+        energy: float = -1.25,
+        charges: np.ndarray | None = None,
+        forces: np.ndarray | None = None,
+    ) -> None:
+        self.overall_status = overall_status
+        self.per_system_status = per_system_status
+        self.converged = converged
+        self.iterations = iterations
+        self.energy = energy
+        self.charges = (
+            np.zeros(atom_count, dtype=np.float64)
+            if charges is None
+            else np.asarray(charges, dtype=np.float64)
+        )
+        self.forces = (
+            np.zeros((atom_count, 3), dtype=np.float64)
+            if forces is None
+            else np.asarray(forces, dtype=np.float64)
+        )
+
+    @staticmethod
+    def _write(buffer, ctype, values) -> None:
+        pointer = ctypes.cast(
+            ctypes.c_void_p(buffer.data), ctypes.POINTER(ctype)
+        )
+        for index, value in enumerate(np.asarray(values).reshape(-1)):
+            pointer[index] = value.item() if hasattr(value, "item") else value
+
+    def xtbloom_batch_init(self, _batch, _size):
+        return 0
+
+    def xtbloom_compute_options_init(self, _options, _size):
+        return 0
+
+    def xtbloom_batch_result_init(self, _result, _size):
+        return 0
+
+    def xtbloom_compute(self, _context, batch_pointer, options_pointer, result_pointer):
+        batch = batch_pointer._obj
+        options = options_pointer._obj
+        result = result_pointer._obj
+        self._write(result.energies, ctypes.c_double, [self.energy])
+        self._write(
+            result.atomic_charges,
+            ctypes.c_double,
+            self.charges,
+        )
+        self._write(result.scc_iterations, ctypes.c_int32, [self.iterations])
+        self._write(result.scc_converged, ctypes.c_uint8, [self.converged])
+        self._write(
+            result.per_system_status,
+            ctypes.c_int32,
+            [self.per_system_status],
+        )
+        if options.flags & 2:
+            self._write(result.forces, ctypes.c_double, self.forces)
+        assert int(batch.total_atoms) == self.charges.size
+        return self.overall_status
+
+    def xtbloom_context_destroy(self, _context):
+        return None
+
+
+def _validation_test_structure() -> StructureInput:
+    return StructureInput(
+        np.array([1, 1]),
+        np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
+    )
+
+
+def _fake_native_bridge(library: _FakeNativeLibrary) -> NativeSCCBridge:
+    bridge = NativeSCCBridge.__new__(NativeSCCBridge)
+    bridge.model = object()
+    bridge.cpu_threads = 1
+    bridge.max_scc_iterations = 12
+    bridge.charge_tolerance = 2.0e-6
+    bridge.energy_tolerance = 3.0e-8
+    bridge.electronic_temperature = 0.0
+    bridge.native_backend = "cpu"
+    bridge.device_training = False
+    bridge._library = library
+    bridge._context = ctypes.c_void_p(1)
+    bridge._callback_error = None
+    bridge._last_callback_metadata = {}
+    bridge._last_density_charge = None
+    bridge._last_density_spin = None
+    bridge._last_correction_energy_tensor = None
+    bridge._last_correction_force_tensor = None
+    bridge._last_density_state_tensor = None
+    bridge._retain_energy_graph = False
+    bridge._lock = threading.RLock()
+    bridge._set_callback = lambda _enabled: None
+    return bridge
+
+
+@pytest.mark.parametrize(
+    ("overall_status", "per_system_status", "converged", "expected"),
+    [
+        (9, 0, 1, "overall native status=9"),
+        (0, 7, 1, "per-system status=7"),
+        (0, 0, 0, "scc_converged=False"),
+    ],
+)
+def test_native_strict_validation_rejects_invalid_status(
+    overall_status: int,
+    per_system_status: int,
+    converged: int,
+    expected: str,
+) -> None:
+    library = _FakeNativeLibrary(
+        2,
+        overall_status=overall_status,
+        per_system_status=per_system_status,
+        converged=converged,
+    )
+    bridge = _fake_native_bridge(library)
+
+    with pytest.raises(SCCValidationError, match=expected) as raised:
+        bridge._compute_native(
+            _validation_test_structure(),
+            callback_enabled=False,
+            request_forces=False,
+        )
+
+    message = str(raised.value)
+    assert "member 0" in message
+    assert "iterations=4" in message
+    assert "max_scc_iterations=12" in message
+    assert "charge_tolerance=2e-06" in message
+    assert "energy_tolerance=3e-08" in message
+
+
+@pytest.mark.parametrize(
+    ("energy", "charges", "forces", "request_forces", "expected"),
+    [
+        (np.nan, None, None, False, "energy contains non-finite"),
+        (None, np.array([np.nan, 0.0]), None, False, "atomic charges contain"),
+        (None, None, np.full((2, 3), np.nan), True, "requested forces contain"),
+    ],
+)
+def test_native_strict_validation_rejects_nonfinite_requested_values(
+    energy: float | None,
+    charges: np.ndarray | None,
+    forces: np.ndarray | None,
+    request_forces: bool,
+    expected: str,
+) -> None:
+    library = _FakeNativeLibrary(
+        2,
+        energy=-1.25 if energy is None else energy,
+        charges=charges,
+        forces=forces,
+    )
+    bridge = _fake_native_bridge(library)
+
+    with pytest.raises(SCCValidationError, match=expected):
+        bridge._compute_native(
+            _validation_test_structure(),
+            callback_enabled=False,
+            request_forces=request_forces,
+        )
+
+
+def test_diagnostic_singlepoint_exposes_finite_unconverged_state() -> None:
+    bridge = _fake_native_bridge(
+        _FakeNativeLibrary(2, converged=0, iterations=12)
+    )
+
+    result = bridge.diagnostic_singlepoint(_validation_test_structure())
+
+    assert result.energy == pytest.approx(-1.25)
+    assert result.metadata["scc_validation"] == "diagnostic-only"
+    assert result.metadata["scc_valid"] is False
+    assert "scc_converged=False" in result.metadata["scc_validation_error"]
+
+
+def test_public_singlepoint_rejects_unconverged_result(monkeypatch) -> None:
+    class FakeResult:
+        energy = -1.25
+        forces = np.zeros((2, 3))
+        charges = np.zeros(2)
+        scc_iterations = 8
+        scc_converged = False
+        scc_status = 0
+
+    class FakeCalculator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def singlepoint(self):
+            return FakeResult()
+
+    monkeypatch.setitem(
+        sys.modules, "xtbloom", types.SimpleNamespace(Calculator=FakeCalculator)
+    )
+
+    with pytest.raises(SCCValidationError, match="scc_converged=False"):
+        XTBloomBackend().singlepoint(_validation_test_structure())
+
+
+def test_failed_force_stencil_reports_atom_axis_and_sign() -> None:
+    model = object()
+    bridge = NativeSCCBridge.__new__(NativeSCCBridge)
+    bridge.model = model
+    bridge.force_mode = "finite_difference"
+    bridge.native_backend = "cpu"
+    bridge.finite_difference_step = 1.0e-4
+    bridge._lock = threading.RLock()
+
+    failed_positions = np.array(
+        [
+            [0.0, bridge.finite_difference_step, 0.0],
+            [1.4, 0.0, 0.0],
+        ]
+    )
+
+    def fake_native(structure, *, callback_enabled, request_forces):
+        del callback_enabled, request_forces
+        if np.allclose(
+            structure.positions, failed_positions, rtol=0.0, atol=1.0e-12
+        ):
+            raise SCCValidationError(
+                "invalid SCC result for member 0: scc_converged=False; "
+                "iterations=3; max_scc_iterations=12; "
+                "charge_tolerance=2e-06; energy_tolerance=3e-08",
+                member="member 0",
+                iterations=np.array([3]),
+                max_scc_iterations=12,
+                charge_tolerance=2.0e-6,
+                energy_tolerance=3.0e-8,
+            )
+        return BackendResult(
+            energy=float(np.square(structure.positions).sum()),
+            forces=np.zeros_like(structure.positions),
+            charges=np.zeros(structure.atomic_numbers.size),
+        )
+
+    bridge._compute_native = fake_native
+
+    with pytest.raises(
+        SCCValidationError,
+        match=r"force stencil atom=0 axis=1 sign=\+",
+    ):
+        bridge.self_consistent(
+            _validation_test_structure(),
+            correction_model=model,
+            backend=object(),
+        )
+
+
+def _fake_batch_bridge(
+    structures: list[StructureInput],
+    *,
+    fail_index: int | None = None,
+) -> NativeSCCBridge:
+    model = object()
+    bridge = NativeSCCBridge.__new__(NativeSCCBridge)
+    bridge.model = model
+
+    def fake_torch(
+        structure,
+        *,
+        correction_model,
+        backend,
+        request_forces=False,
+    ):
+        del correction_model, backend, request_forces
+        index = next(i for i, item in enumerate(structures) if item is structure)
+        if index == fail_index:
+            raise SCCValidationError(
+                "invalid SCC result for member 0: per-system status=5; "
+                "iterations=4; max_scc_iterations=12; "
+                "charge_tolerance=2e-06; energy_tolerance=3e-08",
+                member="member 0",
+                iterations=np.array([4]),
+                max_scc_iterations=12,
+                charge_tolerance=2.0e-6,
+                energy_tolerance=3.0e-8,
+            )
+        value = torch.tensor(1.25 + index, dtype=torch.float64)
+        return DifferentiableSCCResult(
+            energy=value,
+            base_energy=float(value),
+            metadata={"scc_validation": "strict", "scc_valid": True},
+        )
+
+    bridge.self_consistent_torch = fake_torch
+    bridge._test_model = model
+    return bridge
+
+
+def test_batch_failure_identifies_original_member() -> None:
+    structures = [
+        _validation_test_structure(),
+        StructureInput(
+            np.array([1, 1, 1]),
+            np.array(
+                [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [-1.4, 0.0, 0.0]]
+            ),
+            multiplicity=2,
+        ),
+    ]
+    bridge = _fake_batch_bridge(structures, fail_index=1)
+
+    with pytest.raises(SCCValidationError, match="batch member 1"):
+        bridge.self_consistent_torch_batch(
+            structures,
+            correction_model=bridge._test_model,
+            backend=object(),
+        )
+
+
+def test_batch_success_preserves_member_energies() -> None:
+    structures = [
+        _validation_test_structure(),
+        StructureInput(
+            np.array([1, 1, 1]),
+            np.array(
+                [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [-1.4, 0.0, 0.0]]
+            ),
+            multiplicity=2,
+        ),
+    ]
+    bridge = _fake_batch_bridge(structures)
+
+    result = bridge.self_consistent_torch_batch(
+        structures,
+        correction_model=bridge._test_model,
+        backend=object(),
+    )
+
+    torch.testing.assert_close(
+        result.energies,
+        torch.tensor([1.25, 2.25], dtype=torch.float64),
+    )
+    assert [item["scc_valid"] for item in result.metadata] == [True, True]
+
+
+def test_strict_training_stops_before_optimizer_step_on_scc_failure() -> None:
+    model = DeepXTBDPA4Model(1, 1, hidden_dim=4).double()
+    structure = _validation_test_structure()
+    bridge = types.SimpleNamespace()
+
+    def fail(*args, **kwargs):
+        del args, kwargs
+        raise SCCValidationError(
+            "invalid SCC result for member 0: scc_converged=False; "
+            "iterations=12; max_scc_iterations=12; "
+            "charge_tolerance=2e-06; energy_tolerance=3e-08"
+        )
+
+    bridge.self_consistent_torch = fail
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    step_calls: list[bool] = []
+    original_step = optimizer.step
+
+    def counted_step(*args, **kwargs):
+        step_calls.append(True)
+        return original_step(*args, **kwargs)
+
+    optimizer.step = counted_step
+    before = [parameter.detach().clone() for parameter in model.parameters()]
+
+    with pytest.raises(SCCValidationError):
+        scc_train_step(
+            model,
+            bridge,
+            structure,
+            target_energy=0.0,
+            optimizer=optimizer,
+            backend=object(),
+        )
+
+    assert not step_calls
+    for parameter, previous in zip(model.parameters(), before, strict=True):
+        torch.testing.assert_close(parameter, previous)
+
+
+def test_strict_training_rejects_diagnostic_result() -> None:
+    model = DeepXTBDPA4Model(1, 1, hidden_dim=4).double()
+    structure = _validation_test_structure()
+    bridge = types.SimpleNamespace()
+    bridge.self_consistent_torch = lambda *args, **kwargs: DifferentiableSCCResult(
+        energy=torch.tensor(0.0, dtype=torch.float64, requires_grad=True),
+        metadata={
+            "scc_validation": "diagnostic-only",
+            "scc_valid": False,
+            "scc_validation_error": "scc_converged=False",
+        },
+    )
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+
+    with pytest.raises(
+        SCCValidationError,
+        match="cannot consume diagnostic-only",
+    ):
+        scc_train_step(
+            model,
+            bridge,
+            structure,
+            target_energy=0.0,
+            optimizer=optimizer,
+            backend=object(),
+        )
+
+
+def test_calculator_batch_failure_identifies_original_member() -> None:
+    model = DeepXTBDPA4Model(1, 1, hidden_dim=2).double()
+    structures = [_validation_test_structure(), _validation_test_structure()]
+
+    class FailingBackend:
+        def singlepoint(self, structure):
+            if structure is structures[1]:
+                raise SCCValidationError(
+                    "invalid SCC result for member 0: scc_converged=False; "
+                    "iterations=5; max_scc_iterations=12; "
+                    "charge_tolerance=2e-06; energy_tolerance=3e-08",
+                    member="member 0",
+                    iterations=np.array([5]),
+                    max_scc_iterations=12,
+                    charge_tolerance=2.0e-6,
+                    energy_tolerance=3.0e-8,
+                )
+            return BackendResult(
+                energy=-1.25,
+                forces=np.zeros_like(structure.positions),
+                charges=np.zeros(structure.atomic_numbers.size),
+            )
+
+    calculator = DeepXTBCalculator(model, backend=FailingBackend(), mode="base")
+    with pytest.raises(SCCValidationError, match="batch member 1"):
+        calculator.batch_singlepoint(structures)
+
+
+def test_strict_batch_training_rejects_diagnostic_member() -> None:
+    model = DeepXTBDPA4Model(1, 1, hidden_dim=4).double()
+    structures = [_validation_test_structure(), _validation_test_structure()]
+    bridge = types.SimpleNamespace()
+    bridge.self_consistent_torch_batch = (
+        lambda *args, **kwargs: types.SimpleNamespace(
+            energies=torch.tensor(
+                [0.0, 0.0], dtype=torch.float64, requires_grad=True
+            ),
+            metadata=[
+                {"scc_validation": "strict", "scc_valid": True},
+                {
+                    "scc_validation": "diagnostic-only",
+                    "scc_valid": False,
+                    "scc_iterations": 12,
+                    "scc_max_iterations": 12,
+                    "charge_tolerance": 2.0e-6,
+                    "energy_tolerance": 3.0e-8,
+                    "scc_validation_error": "scc_converged=False",
+                },
+            ],
+        )
+    )
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+
+    with pytest.raises(
+        SCCValidationError,
+        match="batch member 1",
+    ):
+        scc_train_batch_step(
+            model,
+            bridge,
+            structures,
+            target_energies=[0.0, 0.0],
+            optimizer=optimizer,
+            backend=object(),
+        )
+
+
+def test_calculator_rejects_diagnostic_public_result() -> None:
+    model = DeepXTBDPA4Model(1, 1, hidden_dim=2).double()
+    structure = _validation_test_structure()
+
+    class DiagnosticBackend:
+        def singlepoint(self, value: StructureInput) -> BackendResult:
+            return BackendResult(
+                energy=-1.0,
+                forces=np.zeros_like(value.positions),
+                charges=np.zeros(value.atomic_numbers.size),
+                metadata={
+                    "scc_validation": "diagnostic-only",
+                    "scc_valid": False,
+                    "scc_validation_error": "scc_converged=False",
+                },
+            )
+
+        def self_consistent(self, value, *, correction_model):
+            raise AssertionError("strict path should not be used")
+
+    calculator = DeepXTBCalculator(
+        model,
+        backend=DiagnosticBackend(),
+        mode="base",
+    )
+    with pytest.raises(
+        SCCValidationError,
+        match="cannot consume diagnostic-only",
+    ):
+        calculator.singlepoint(
+            structure.atomic_numbers,
+            structure.positions,
+        )

@@ -6,7 +6,13 @@ available explicitly as :class:`NativeSCCBridge` and never changes the
 released xTBloom package.
 """
 
-from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
+from .backend import (
+    BackendResult,
+    SCCBridge,
+    SCCValidationError,
+    StructureInput,
+    XTBloomBackend,
+)
 from .calculator import DeepXTBCalculator, DeepXTBResult
 from .dataset import (
     AtomicEnergyOffsetFit,
@@ -57,6 +63,7 @@ __all__ = [
     "FeatureSet",
     "ImplicitAdjointResult",
     "PDMDescriptor",
+    "SCCValidationError",
     "NativeSCCBridge",
     "SCCBridge",
     "StructureInput",

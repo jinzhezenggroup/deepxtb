@@ -7,7 +7,14 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .backend import BackendResult, ElectronicBackend, StructureInput, XTBloomBackend
+from .backend import (
+    BackendResult,
+    ElectronicBackend,
+    StructureInput,
+    XTBloomBackend,
+    _contextualize_scc_error,
+    _require_strict_scc_metadata,
+)
 from .model import DeepXTBDPA4Model
 
 
@@ -79,7 +86,13 @@ class DeepXTBCalculator:
             charge=charge,
             multiplicity=multiplicity,
         )
-        return self.backend.singlepoint(structure)
+        result = self.backend.singlepoint(structure)
+        _require_strict_scc_metadata(
+            result.metadata,
+            member="member 0",
+            consumer="strict SCC calculator",
+        )
+        return result
 
     def singlepoint(
         self,
@@ -112,10 +125,19 @@ class DeepXTBCalculator:
         return self._result_from_backend(result)
 
     @staticmethod
-    def _result_from_backend(result: BackendResult) -> DeepXTBResult:
+    def _result_from_backend(
+        result: BackendResult,
+        *,
+        member: str = "member 0",
+    ) -> DeepXTBResult:
         """Preserve bridge-reported base/correction energy decomposition."""
 
         metadata = result.metadata
+        _require_strict_scc_metadata(
+            metadata,
+            member=member,
+            consumer="strict SCC calculator",
+        )
         base_energy = float(metadata.get("base_energy", result.energy))
         correction_energy = float(
             metadata.get("correction_energy", result.energy - base_energy)
@@ -146,15 +168,24 @@ class DeepXTBCalculator:
         if not structures:
             raise ValueError("structures must contain at least one member")
         outputs: list[DeepXTBResult] = []
-        for structure in structures:
+        for index, structure in enumerate(structures):
             if not isinstance(structure, StructureInput):
                 raise TypeError("batch members must be StructureInput instances")
-            if self.mode == "sc":
-                result = self.backend.self_consistent(
-                    structure,
-                    correction_model=self.model,
+            try:
+                if self.mode == "sc":
+                    result = self.backend.self_consistent(
+                        structure,
+                        correction_model=self.model,
+                    )
+                else:
+                    result = self.backend.singlepoint(structure)
+                outputs.append(
+                    self._result_from_backend(
+                        result, member=f"member {index}"
+                    )
                 )
-            else:
-                result = self.backend.singlepoint(structure)
-            outputs.append(self._result_from_backend(result))
+            except Exception as error:
+                raise _contextualize_scc_error(
+                    error, f"batch member {index}"
+                ) from error
         return outputs

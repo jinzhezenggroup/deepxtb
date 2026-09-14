@@ -166,6 +166,12 @@ E_surrogate = E_native + E_NN - stop_gradient(E_NN)
 PyTorch 运算。预计算 `TrainingFrame`/`train_step` 仍可用于初始化模型，但不再
 是最终 SCC 训练方案。
 
+严格 native 入口在暴露结果前检查 overall/per-system status、SCC 收敛标志、
+迭代计数和所有请求输出的有限性；失败会抛出 `SCCValidationError`，并保留
+成员、迭代次数及实际迭代上限和容差。`NativeSCCBridge.diagnostic_singlepoint()`
+只用于检查有限的诊断状态，返回值明确标记为 `scc_validation="diagnostic-only"`；
+训练和数据集边界拒绝该状态，不会把未收敛结果送入优化器或标签。
+
 当请求力标签时，第一版对每个坐标的完整校正 SCC 能量做中心差分（每个结构
 额外 `6 * natom` 次 native SCC），再把这些位移计算的 NN 图组合成可反传的力。
 因此力损失也会更新 NN 参数，并包含 SCC 密度响应；代价是计算昂贵。后续生产版

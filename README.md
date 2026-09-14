@@ -36,6 +36,12 @@ bridge = NativeSCCBridge(model, projection_mode="deeptab", force_mode="native")
 backend = XTBloomBackend(sc_bridge=bridge)
 ```
 
+严格 SCC 入口会在返回结果前检查 native 总状态、逐体系状态、收敛标志以及
+所有请求输出的有限性；失败会抛出 `SCCValidationError`，并包含成员、迭代次数和
+实际 SCC 容差。需要检查有限但未收敛的诊断结果时，可显式调用
+`NativeSCCBridge.diagnostic_singlepoint()`；该结果标记为
+`scc_validation="diagnostic-only"`，不能进入严格训练，也不会触发自动重试。
+
 要启用真正的 CUDA device-side SCC（不进入 Python callback），使用受限的
 native-shell 模式：
 

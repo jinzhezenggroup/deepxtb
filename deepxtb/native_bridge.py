@@ -21,7 +21,16 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
-from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
+from .backend import (
+    BackendResult,
+    SCCBridge,
+    SCCValidationError,
+    StructureInput,
+    XTBloomBackend,
+    _contextualize_scc_error,
+    _require_strict_scc_metadata,
+    _validate_scc_result,
+)
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
 from .state import ChargeSpinCondition
@@ -1272,8 +1281,9 @@ class NativeSCCBridge(SCCBridge):
         *,
         callback_enabled: bool,
         request_forces: bool,
+        diagnostic_only: bool = False,
     ) -> BackendResult:
-        """Run one synchronous native call while retaining all C buffer owners."""
+        """Run one native call and validate its result before exposing it."""
 
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
@@ -1284,12 +1294,12 @@ class NativeSCCBridge(SCCBridge):
         charges = np.asarray([structure.charge], dtype=np.float64)
         unpaired = np.asarray([structure.multiplicity - 1], dtype=np.int32)
         spin_channels = np.asarray([structure.condition.spin_channels], dtype=np.int32)
-        energies = np.empty(1, dtype=np.float64)
-        forces = np.empty((numbers.size, 3), dtype=np.float64)
-        atomic_charges = np.empty(numbers.size, dtype=np.float64)
-        iterations = np.empty(1, dtype=np.int32)
-        converged = np.empty(1, dtype=np.uint8)
-        statuses = np.empty(1, dtype=np.int32)
+        energies = np.full(1, np.nan, dtype=np.float64)
+        forces = np.full((numbers.size, 3), np.nan, dtype=np.float64)
+        atomic_charges = np.full(numbers.size, np.nan, dtype=np.float64)
+        iterations = np.full(1, -1, dtype=np.int32)
+        converged = np.zeros(1, dtype=np.uint8)
+        statuses = np.full(1, _STATUS_INTERNAL_ERROR, dtype=np.int32)
 
         batch = _Batch()
         self._check_status(
@@ -1366,14 +1376,47 @@ class NativeSCCBridge(SCCBridge):
                     self._set_device_model(True)
             elif callback_enabled:
                 self._set_callback(True)
-        if status != _STATUS_SUCCESS:
-            callback_error = self._callback_error
-            if callback_error is not None:
-                self._callback_error = previous_error
-                raise RuntimeError("DeepXTB callback failed") from callback_error
-            self._check_status(status, "xTBloom compute")
+        callback_error = self._callback_error
         self._callback_error = previous_error
-        return BackendResult(
+        try:
+            validation_message = _validate_scc_result(
+                overall_status=status,
+                per_system_status=statuses,
+                scc_converged=converged,
+                scc_iterations=iterations,
+                energies=energies,
+                forces=forces if request_forces else None,
+                charges=atomic_charges,
+                expected_atom_count=numbers.size,
+                request_forces=request_forces,
+                member="member 0",
+                max_scc_iterations=self.max_scc_iterations,
+                charge_tolerance=self.charge_tolerance,
+                energy_tolerance=self.energy_tolerance,
+                diagnostic_only=diagnostic_only,
+                additional_values=(
+                    {
+                        "density_charge": self._last_density_charge,
+                        "density_spin": self._last_density_spin,
+                    }
+                    if callback_enabled and self.native_backend != "cuda-device"
+                    else None
+                ),
+            )
+        except SCCValidationError as validation_error:
+            if callback_error is None:
+                raise
+            raise SCCValidationError(
+                f"{validation_error}; callback error: {callback_error}",
+                member=validation_error.member,
+                iterations=validation_error.iterations,
+                max_scc_iterations=validation_error.max_scc_iterations,
+                charge_tolerance=validation_error.charge_tolerance,
+                energy_tolerance=validation_error.energy_tolerance,
+            ) from callback_error
+        if callback_error is not None:
+            raise RuntimeError("DeepXTB callback failed") from callback_error
+        return_value = BackendResult(
             energy=float(energies[0]),
             forces=forces if request_forces else np.zeros_like(positions),
             charges=atomic_charges,
@@ -1392,6 +1435,9 @@ class NativeSCCBridge(SCCBridge):
                 "scc_iterations": int(iterations[0]),
                 "scc_converged": bool(converged[0]),
                 "scc_status": int(statuses[0]),
+                "scc_max_iterations": self.max_scc_iterations,
+                "charge_tolerance": self.charge_tolerance,
+                "energy_tolerance": self.energy_tolerance,
                 "native_callback": bool(callback_enabled),
                 "strict_nn_forces": bool(request_forces and callback_enabled),
                 "force_components": (
@@ -1404,8 +1450,67 @@ class NativeSCCBridge(SCCBridge):
                     else None
                 ),
                 "callback_metadata": dict(self._last_callback_metadata),
+                "scc_validation": (
+                    "diagnostic-only" if diagnostic_only else "strict"
+                ),
+                "scc_valid": validation_message is None,
+                **(
+                    {"scc_validation_error": validation_message}
+                    if validation_message is not None
+                    else {}
+                ),
             },
         )
+        return return_value
+
+    def _compute_native_checked(
+        self,
+        context: str,
+        structure: StructureInput,
+        *,
+        callback_enabled: bool,
+        request_forces: bool,
+    ) -> BackendResult:
+        """Run a strict native solve and attach its caller context to errors."""
+
+        try:
+            result = self._compute_native(
+                structure,
+                callback_enabled=callback_enabled,
+                request_forces=request_forces,
+            )
+            _require_strict_scc_metadata(
+                result.metadata,
+                member="member 0",
+                consumer="strict native SCC",
+            )
+            return result
+        except Exception as error:
+            raise _contextualize_scc_error(error, context) from error
+
+    def diagnostic_singlepoint(
+        self,
+        structure: StructureInput,
+        *,
+        callback_enabled: bool = False,
+        request_forces: bool = False,
+    ) -> BackendResult:
+        """Inspect one native result without strict SCC convergence gating.
+
+        This explicitly diagnostic-only path may return a finite,
+        unconverged result marked with ``scc_valid=False``.  It is not used by
+        any strict public or training entry point.
+        """
+
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be a StructureInput")
+        with self._lock:
+            return self._compute_native(
+                structure,
+                callback_enabled=callback_enabled,
+                request_forces=request_forces,
+                diagnostic_only=True,
+            )
 
     def self_consistent(
         self,
@@ -1427,13 +1532,17 @@ class NativeSCCBridge(SCCBridge):
                 "NativeSCCBridge was initialized with a different correction model"
             )
         with self._lock:
-            corrected = self._compute_native(
+            corrected = self._compute_native_checked(
+                "corrected SCC solve",
                 structure,
                 callback_enabled=True,
                 request_forces=self.force_mode == "native",
             )
-            baseline = self._compute_native(
-                structure, callback_enabled=False, request_forces=False
+            baseline = self._compute_native_checked(
+                "baseline SCC solve",
+                structure,
+                callback_enabled=False,
+                request_forces=False,
             )
             if self.force_mode == "finite_difference":
                 force = np.zeros_like(structure.positions, dtype=np.float64)
@@ -1442,7 +1551,8 @@ class NativeSCCBridge(SCCBridge):
                     for axis in range(3):
                         displaced = structure.positions.copy()
                         displaced[atom, axis] += step
-                        plus = self._compute_native(
+                        plus = self._compute_native_checked(
+                            f"force stencil atom={atom} axis={axis} sign=+",
                             StructureInput(
                                 structure.atomic_numbers,
                                 displaced,
@@ -1453,7 +1563,8 @@ class NativeSCCBridge(SCCBridge):
                             request_forces=False,
                         )
                         displaced[atom, axis] -= 2.0 * step
-                        minus = self._compute_native(
+                        minus = self._compute_native_checked(
+                            f"force stencil atom={atom} axis={axis} sign=-",
                             StructureInput(
                                 structure.atomic_numbers,
                                 displaced,
@@ -1525,12 +1636,18 @@ class NativeSCCBridge(SCCBridge):
             # The native graph owns an immutable checkpoint.  Rebuild/upload
             # it at every optimizer step so PyTorch updates are visible to SCC.
             self._install_device_model(training=True)
-            corrected = self._compute_native(
-                structure, callback_enabled=True, request_forces=False
+            corrected = self._compute_native_checked(
+                "corrected CUDA SCC solve",
+                structure,
+                callback_enabled=True,
+                request_forces=False,
             )
             flat_gradient = self._copy_device_parameter_gradient()
-            baseline = self._compute_native(
-                structure, callback_enabled=False, request_forces=False
+            baseline = self._compute_native_checked(
+                "baseline CUDA SCC solve",
+                structure,
+                callback_enabled=False,
+                request_forces=False,
             )
             parameters = self._device_parameter_tensors()
             parameter = next(self.model.parameters())
@@ -1589,18 +1706,26 @@ class NativeSCCBridge(SCCBridge):
                 "NativeSCCBridge was initialized with a different correction model"
             )
         step = self.finite_difference_step
-        central = self._self_consistent_torch_device(
-            structure,
-            correction_model=correction_model,
-            backend=backend,
-        )
+        try:
+            central = self._self_consistent_torch_device(
+                structure,
+                correction_model=correction_model,
+                backend=backend,
+            )
+        except Exception as error:
+            raise _contextualize_scc_error(
+                error, "central CUDA force SCC solve"
+            ) from error
         # The forward force is now evaluated by the native device-side
         # stationary derivative.  We retain the displaced-energy graph below
         # only for the currently implemented mixed dF/dtheta fallback, so
         # optimizer gradients remain available while the value itself never
         # comes from coordinate finite differences.
-        analytic_native = self._compute_native(
-            structure, callback_enabled=True, request_forces=True
+        analytic_native = self._compute_native_checked(
+            "analytic CUDA force SCC solve",
+            structure,
+            callback_enabled=True,
+            request_forces=True,
         )
         force_values: list[torch.Tensor] = []
         for atom in range(structure.positions.shape[0]):
@@ -1608,27 +1733,39 @@ class NativeSCCBridge(SCCBridge):
             for axis in range(3):
                 displaced = structure.positions.copy()
                 displaced[atom, axis] += step
-                plus = self._self_consistent_torch_device(
-                    StructureInput(
-                        structure.atomic_numbers,
-                        displaced,
-                        charge=structure.charge,
-                        multiplicity=structure.multiplicity,
-                    ),
-                    correction_model=correction_model,
-                    backend=backend,
-                )
+                try:
+                    plus = self._self_consistent_torch_device(
+                        StructureInput(
+                            structure.atomic_numbers,
+                            displaced,
+                            charge=structure.charge,
+                            multiplicity=structure.multiplicity,
+                        ),
+                        correction_model=correction_model,
+                        backend=backend,
+                    )
+                except Exception as error:
+                    raise _contextualize_scc_error(
+                        error,
+                        f"force stencil atom={atom} axis={axis} sign=+",
+                    ) from error
                 displaced[atom, axis] -= 2.0 * step
-                minus = self._self_consistent_torch_device(
-                    StructureInput(
-                        structure.atomic_numbers,
-                        displaced,
-                        charge=structure.charge,
-                        multiplicity=structure.multiplicity,
-                    ),
-                    correction_model=correction_model,
-                    backend=backend,
-                )
+                try:
+                    minus = self._self_consistent_torch_device(
+                        StructureInput(
+                            structure.atomic_numbers,
+                            displaced,
+                            charge=structure.charge,
+                            multiplicity=structure.multiplicity,
+                        ),
+                        correction_model=correction_model,
+                        backend=backend,
+                    )
+                except Exception as error:
+                    raise _contextualize_scc_error(
+                        error,
+                        f"force stencil atom={atom} axis={axis} sign=-",
+                    ) from error
                 axis_values.append(-(plus.energy - minus.energy) / (2.0 * step))
             force_values.append(torch.stack(axis_values))
 
@@ -1732,8 +1869,10 @@ class NativeSCCBridge(SCCBridge):
             current_structure: StructureInput,
             *,
             request_native_forces: bool = False,
+            context: str = "corrected SCC solve",
         ) -> tuple[BackendResult, torch.Tensor]:
-            native = self._compute_native(
+            native = self._compute_native_checked(
+                context,
                 current_structure,
                 callback_enabled=True,
                 request_forces=request_native_forces,
@@ -1760,7 +1899,8 @@ class NativeSCCBridge(SCCBridge):
                     structure, request_native_forces=use_analytic_forces
                 )
                 converged_state = self._last_density_state_tensor
-                baseline = self._compute_native(
+                baseline = self._compute_native_checked(
+                    "baseline SCC solve",
                     structure,
                     callback_enabled=False,
                     request_forces=False,
@@ -1799,7 +1939,13 @@ class NativeSCCBridge(SCCBridge):
                                     charge=structure.charge,
                                     multiplicity=structure.multiplicity,
                                 )
-                                _, plus_energy = corrected_energy(plus_structure)
+                                _, plus_energy = corrected_energy(
+                                    plus_structure,
+                                    context=(
+                                        f"force stencil atom={atom} "
+                                        f"axis={axis} sign=+"
+                                    ),
+                                )
                                 displaced[atom, axis] -= 2.0 * step
                                 minus_structure = StructureInput(
                                     structure.atomic_numbers,
@@ -1807,7 +1953,13 @@ class NativeSCCBridge(SCCBridge):
                                     charge=structure.charge,
                                     multiplicity=structure.multiplicity,
                                 )
-                                _, minus_energy = corrected_energy(minus_structure)
+                                _, minus_energy = corrected_energy(
+                                    minus_structure,
+                                    context=(
+                                        f"force stencil atom={atom} "
+                                        f"axis={axis} sign=-"
+                                    ),
+                                )
                                 axis_values.append(
                                     -(plus_energy - minus_energy) / (2.0 * step)
                                 )
@@ -1880,15 +2032,28 @@ class NativeSCCBridge(SCCBridge):
         if backend is None:
             raise TypeError("backend must be an XTBloomBackend instance")
 
-        results = [
-            self.self_consistent_torch(
-                structure,
-                correction_model=correction_model,
-                backend=backend,
-                request_forces=request_forces,
-            )
-            for structure in structures
-        ]
+        results: list[DifferentiableSCCResult] = []
+        for index, structure in enumerate(structures):
+            try:
+                result = self.self_consistent_torch(
+                    structure,
+                    correction_model=correction_model,
+                    backend=backend,
+                    request_forces=request_forces,
+                )
+                _require_strict_scc_metadata(
+                    result.metadata,
+                    member=f"member {index}",
+                    consumer="strict native SCC batch",
+                )
+            except Exception as error:
+                context = (
+                    f"batch member {index} "
+                    f"(charge={structure.charge}, "
+                    f"multiplicity={structure.multiplicity})"
+                )
+                raise _contextualize_scc_error(error, context) from error
+            results.append(result)
         energies = torch.stack([item.energy for item in results])
         base_energies = torch.as_tensor(
             [item.base_energy for item in results],
