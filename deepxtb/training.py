@@ -37,6 +37,169 @@ def _finite_array(value: object, *, dtype: np.dtype, name: str) -> np.ndarray:
     return array
 
 
+def _validate_objective_weights(
+    energy_weight: float,
+    force_weight: float | None = None,
+) -> tuple[float, float | None]:
+    """Validate nonnegative weights and reject an empty objective."""
+
+    normalized: dict[str, float] = {}
+    for name, value in (
+        ("energy_weight", energy_weight),
+        ("force_weight", force_weight),
+    ):
+        if value is None:
+            if name == "force_weight":
+                continue
+            raise ValueError(f"{name} must be finite and nonnegative")
+        try:
+            current = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{name} must be finite and nonnegative") from exc
+        if not np.isfinite(current) or current < 0.0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+        normalized[name] = current
+    energy = normalized["energy_weight"]
+    force = normalized.get("force_weight")
+    if energy == 0.0 and (force is None or force == 0.0):
+        raise ValueError("at least one objective weight must be positive")
+    return energy, force
+
+
+def _clear_training_gradients(
+    model: DeepXTBDPA4Model, optimizer: torch.optim.Optimizer
+) -> None:
+    """Clear stale gradients on optimizer and model-owned parameters."""
+
+    optimizer.zero_grad(set_to_none=True)
+    for parameter in model.parameters():
+        parameter.grad = None
+
+
+def _finite_tensor(value: torch.Tensor) -> bool:
+    """Return whether all entries are finite, including sparse gradients."""
+
+    if value.is_sparse:
+        value = value.coalesce().values()
+    return bool(torch.isfinite(value.detach()).all().item())
+
+
+def _validate_training_loss(loss: torch.Tensor, *, context: str) -> None:
+    """Reject malformed or non-finite objectives before autograd."""
+
+    if not isinstance(loss, torch.Tensor) or loss.numel() != 1:
+        raise ValueError(f"{context}: loss must be a scalar tensor")
+    if not loss.is_floating_point():
+        raise TypeError(f"{context}: loss must be floating-point")
+    if not _finite_tensor(loss):
+        value = loss.detach().cpu().reshape(-1)[0].item()
+        raise FloatingPointError(f"{context}: non-finite loss ({value!r})")
+
+
+def _checked_optimizer_step(
+    model: DeepXTBDPA4Model,
+    optimizer: torch.optim.Optimizer,
+    loss: torch.Tensor,
+    *,
+    context: str,
+    parameter_gradients: Sequence[torch.Tensor | None] | None = None,
+) -> None:
+    """Backpropagate, validate active gradients, and then update parameters.
+
+    Frozen parameters and trainable parameters unused by the active objective
+    are allowed.  At least one trainable parameter must receive a gradient.
+    """
+
+    _validate_training_loss(loss, context=context)
+    named_parameters = tuple(model.named_parameters())
+    if parameter_gradients is None:
+        if not loss.requires_grad:
+            raise RuntimeError(
+                f"{context}: loss has no autograd path to trainable parameters"
+            )
+        loss.backward()
+    else:
+        supplied = tuple(parameter_gradients)
+        if len(supplied) != len(named_parameters):
+            raise RuntimeError(
+                f"{context}: implicit gradient count does not match model "
+                f"({len(supplied)} != {len(named_parameters)})"
+            )
+        for (name, parameter), gradient in zip(
+            named_parameters, supplied, strict=True
+        ):
+            if parameter.requires_grad and gradient is not None:
+                if not isinstance(gradient, torch.Tensor):
+                    raise TypeError(
+                        f"{context}: gradient for parameter {name!r} must be a tensor"
+                    )
+                if gradient.shape != parameter.shape:
+                    raise RuntimeError(
+                        f"{context}: gradient shape for parameter {name!r} does "
+                        "not match parameter shape "
+                        f"({tuple(gradient.shape)} != {tuple(parameter.shape)})"
+                    )
+                parameter.grad = gradient.detach().clone()
+
+    active = 0
+    unused: list[str] = []
+    frozen: list[str] = []
+    for name, parameter in named_parameters:
+        if not parameter.requires_grad:
+            frozen.append(name)
+            continue
+        if parameter.grad is None:
+            unused.append(name)
+            continue
+        active += 1
+        if not _finite_tensor(parameter.grad):
+            value = loss.detach().cpu().reshape(-1)[0].item()
+            raise FloatingPointError(
+                f"{context}: non-finite gradient for parameter {name!r}; "
+                f"loss={value!r}"
+            )
+    if active == 0:
+        raise RuntimeError(
+            f"{context}: no active trainable parameter gradients "
+            f"(unused={', '.join(unused) or 'none'}; "
+            f"frozen={', '.join(frozen) or 'none'})"
+        )
+    optimizer.step()
+
+
+def _require_effective_objective(
+    energy_weight: float,
+    force_weight: float,
+    *,
+    has_force_labels: bool,
+) -> None:
+    """Reject a positive force weight when no force labels are available."""
+
+    if energy_weight == 0.0 and force_weight > 0.0 and not has_force_labels:
+        raise ValueError(
+            "force_weight > 0 requires force labels when energy_weight is zero"
+        )
+
+
+def _scc_context(structure: "StructureInput", *, prefix: str) -> str:
+    """Render frame metadata for SCC training failure diagnostics."""
+
+    return (
+        f"{prefix} (natom={structure.atomic_numbers.size}, "
+        f"charge={structure.charge:g}, multiplicity={structure.multiplicity})"
+    )
+
+
+def _scc_batch_context(structures: Sequence["StructureInput"]) -> str:
+    """Render ragged-batch metadata for SCC training failure diagnostics."""
+
+    members = ", ".join(
+        f"natom={item.atomic_numbers.size},Q={item.charge:g},M={item.multiplicity}"
+        for item in structures
+    )
+    return f"SCC training batch (batch_size={len(structures)}; {members})"
+
+
 @dataclass(frozen=True)
 class TrainingFrame:
     """One supervised DeepXTB correction frame.
@@ -313,13 +476,20 @@ def predict_energy_force(
     batch: TrainingBatch,
     *,
     create_graph: bool = False,
+    compute_force: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Predict correction energy and force from a precomputed feature batch."""
+    """Predict correction energy and, when requested, force from features."""
 
     parameter = next(model.parameters())
     data = batch.to(parameter.device, dtype=parameter.dtype)
-    geometry = data.geometry_features.detach().requires_grad_(True)
-    electronic = data.electronic_features.detach().requires_grad_(True)
+    geometry = data.geometry_features.detach()
+    electronic = data.electronic_features.detach()
+    needs_force = compute_force and (
+        data.geometry_jacobian is not None or data.electronic_jacobian is not None
+    )
+    if needs_force:
+        geometry = geometry.detach().requires_grad_(True)
+        electronic = electronic.detach().requires_grad_(True)
     energy = model.forward_from_features(
         geometry,
         electronic,
@@ -327,7 +497,7 @@ def predict_energy_force(
         data.condition,
         atom_mask=data.atom_mask,
     )
-    if data.geometry_jacobian is None and data.electronic_jacobian is None:
+    if not needs_force:
         return energy, None
     grad_geometry, grad_electronic = torch.autograd.grad(
         energy.sum(),
@@ -363,24 +533,39 @@ def correction_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Return weighted energy/force MSE and detached diagnostic components."""
 
-    if not np.isfinite(energy_weight) or energy_weight < 0.0:
-        raise ValueError("energy_weight must be finite and nonnegative")
-    if not np.isfinite(force_weight) or force_weight < 0.0:
-        raise ValueError("force_weight must be finite and nonnegative")
-    energy, predicted_force = predict_energy_force(
-        model, batch, create_graph=create_graph
+    energy_weight, force_weight = _validate_objective_weights(
+        energy_weight, force_weight
     )
-    data = batch.to(energy.device, dtype=energy.dtype)
-    energy_loss = torch.mean((energy - data.energies) ** 2)
-    total = float(energy_weight) * energy_loss
-    force_loss = energy_loss.new_zeros(())
-    if data.forces is not None:
+    assert force_weight is not None
+    parameter = next(model.parameters())
+    data = batch.to(parameter.device, dtype=parameter.dtype)
+    force_active = data.forces is not None and force_weight > 0.0
+    _require_effective_objective(
+        energy_weight,
+        force_weight,
+        has_force_labels=data.forces is not None,
+    )
+    energy, predicted_force = predict_energy_force(
+        model,
+        batch,
+        create_graph=create_graph and force_active,
+        compute_force=force_active,
+    )
+    if energy_weight > 0.0:
+        energy_loss = torch.mean((energy - data.energies) ** 2)
+        total = energy_weight * energy_loss
+    else:
+        energy_loss = torch.mean((energy.detach() - data.energies) ** 2)
+        total = energy.new_zeros(())
+    force_loss = energy.new_zeros(())
+    if force_active:
+        assert data.forces is not None
         if predicted_force is None:
             raise ValueError("force labels require at least one feature Jacobian")
         mask = data.atom_mask[..., None].to(dtype=energy.dtype)
         squared = (predicted_force - data.forces) ** 2 * mask
         force_loss = squared.sum() / torch.clamp(mask.sum() * 3.0, min=1.0)
-        total = total + float(force_weight) * force_loss
+        total = total + force_weight * force_loss
     diagnostics = {
         "energy_loss": energy_loss.detach(),
         "force_loss": force_loss.detach(),
@@ -397,18 +582,26 @@ def train_step(
     energy_weight: float = 1.0,
     force_weight: float = 0.1,
 ) -> dict[str, float]:
-    """Run one optimizer step and return scalar diagnostics."""
+    """Run one checked optimizer step and return scalar diagnostics."""
 
-    optimizer.zero_grad(set_to_none=True)
+    _clear_training_gradients(model, optimizer)
+    energy_weight, force_weight = _validate_objective_weights(
+        energy_weight, force_weight
+    )
+    assert force_weight is not None
     loss, diagnostics = correction_loss(
         model,
         batch,
         energy_weight=energy_weight,
         force_weight=force_weight,
-        create_graph=batch.forces is not None,
+        create_graph=batch.forces is not None and force_weight > 0.0,
     )
-    loss.backward()
-    optimizer.step()
+    _checked_optimizer_step(
+        model,
+        optimizer,
+        loss,
+        context=f"feature training batch (batch_size={batch.energies.shape[0]})",
+    )
     return {name: float(value.cpu()) for name, value in diagnostics.items()}
 
 
@@ -445,8 +638,8 @@ def scc_train_step(
     optimizer
         PyTorch optimizer whose parameter set contains ``model``.
     target_forces
-        Optional reference total forces with shape ``(natom, 3)``.  Supplying
-        this array requests differentiable finite-difference SCC forces.
+        Optional reference total forces with shape ``(natom, 3)``.  A force
+        request is made only when ``force_weight`` is positive.
     backend
         Optional :class:`XTBloomBackend` carrying caller configuration.  When
         omitted, a minimal adapter pointing at ``bridge`` is created.
@@ -458,12 +651,13 @@ def scc_train_step(
         raise TypeError("model must be a DeepXTBDPA4Model")
     if not isinstance(structure, StructureInput):
         raise TypeError("structure must be a StructureInput")
+    _clear_training_gradients(model, optimizer)
+    energy_weight, force_weight = _validate_objective_weights(
+        energy_weight, force_weight
+    )
+    assert force_weight is not None
     if not np.isfinite(float(target_energy)):
         raise ValueError("target_energy must be finite")
-    if not np.isfinite(energy_weight) or energy_weight < 0.0:
-        raise ValueError("energy_weight must be finite and nonnegative")
-    if not np.isfinite(force_weight) or force_weight < 0.0:
-        raise ValueError("force_weight must be finite and nonnegative")
     target_force_array: np.ndarray | None = None
     if target_forces is not None:
         target_force_array = _finite_array(
@@ -474,38 +668,54 @@ def scc_train_step(
                 "target_forces must have shape "
                 f"({structure.atomic_numbers.size}, 3)"
             )
+    force_active = target_force_array is not None and force_weight > 0.0
+    _require_effective_objective(
+        energy_weight,
+        force_weight,
+        has_force_labels=target_force_array is not None,
+    )
 
     if backend is None:
         from .backend import XTBloomBackend
 
         backend = XTBloomBackend(sc_bridge=bridge)
 
-    optimizer.zero_grad(set_to_none=True)
     result = bridge.self_consistent_torch(
         structure,
         correction_model=model,
         backend=backend,
-        request_forces=target_force_array is not None,
+        request_forces=force_active,
     )
     target_energy_tensor = torch.as_tensor(
         float(target_energy), device=result.energy.device, dtype=result.energy.dtype
     )
-    energy_loss = (result.energy - target_energy_tensor).square().mean()
-    total_loss = float(energy_weight) * energy_loss
-    force_loss = energy_loss.new_zeros(())
-    if target_force_array is not None:
+    if energy_weight > 0.0:
+        energy_loss = (result.energy - target_energy_tensor).square().mean()
+        total_loss = energy_weight * energy_loss
+    else:
+        energy_loss = (
+            result.energy.detach() - target_energy_tensor
+        ).square().mean()
+        total_loss = result.energy.new_zeros(())
+    force_loss = result.energy.new_zeros(())
+    if force_active:
         if result.forces is None:
             raise RuntimeError("bridge did not return requested SCC forces")
+        assert target_force_array is not None
         target_force_tensor = torch.as_tensor(
             target_force_array,
             device=result.forces.device,
             dtype=result.forces.dtype,
         )
         force_loss = (result.forces - target_force_tensor).square().mean()
-        total_loss = total_loss + float(force_weight) * force_loss
+        total_loss = total_loss + force_weight * force_loss
 
-    total_loss.backward()
-    optimizer.step()
+    _checked_optimizer_step(
+        model,
+        optimizer,
+        total_loss,
+        context=_scc_context(structure, prefix="SCC training frame"),
+    )
     return {
         "energy_loss": float(energy_loss.detach().cpu()),
         "force_loss": float(force_loss.detach().cpu()),
@@ -526,13 +736,7 @@ def scc_train_batch_step(
     force_weight: float = 0.1,
     backend: "XTBloomBackend | None" = None,
 ) -> dict[str, float]:
-    """Run one optimizer step over a ragged real-time SCC batch.
-
-    The native callback currently evaluates members serially, but all member
-    graphs are retained and reduced in one weighted loss before ``backward``.
-    This provides correct variable-atom batching today and leaves the native
-    dispatch seam replaceable by a true CUDA ragged batch later.
-    """
+    """Run one checked optimizer step over a ragged real-time SCC batch."""
 
     from .backend import StructureInput
 
@@ -542,10 +746,11 @@ def scc_train_batch_step(
         raise ValueError("structures must contain at least one member")
     if any(not isinstance(item, StructureInput) for item in structures):
         raise TypeError("all batch members must be StructureInput instances")
-    if not np.isfinite(energy_weight) or energy_weight < 0.0:
-        raise ValueError("energy_weight must be finite and nonnegative")
-    if not np.isfinite(force_weight) or force_weight < 0.0:
-        raise ValueError("force_weight must be finite and nonnegative")
+    _clear_training_gradients(model, optimizer)
+    energy_weight, force_weight = _validate_objective_weights(
+        energy_weight, force_weight
+    )
+    assert force_weight is not None
 
     target_energy_tensor = torch.as_tensor(target_energies, dtype=torch.float64)
     if (
@@ -569,28 +774,40 @@ def scc_train_batch_step(
                     f"({structure.atomic_numbers.size}, 3)"
                 )
             target_force_arrays.append(array)
+    force_active = target_force_arrays is not None and force_weight > 0.0
+    _require_effective_objective(
+        energy_weight,
+        force_weight,
+        has_force_labels=target_force_arrays is not None,
+    )
 
     if backend is None:
         from .backend import XTBloomBackend
 
         backend = XTBloomBackend(sc_bridge=bridge)
 
-    optimizer.zero_grad(set_to_none=True)
     result = bridge.self_consistent_torch_batch(
         structures,
         correction_model=model,
         backend=backend,
-        request_forces=target_force_arrays is not None,
+        request_forces=force_active,
     )
     target_energy = target_energy_tensor.to(
         device=result.energies.device, dtype=result.energies.dtype
     )
-    energy_loss = (result.energies - target_energy).square().mean()
-    total_loss = float(energy_weight) * energy_loss
-    force_loss = energy_loss.new_zeros(())
-    if target_force_arrays is not None:
+    if energy_weight > 0.0:
+        energy_loss = (result.energies - target_energy).square().mean()
+        total_loss = energy_weight * energy_loss
+    else:
+        energy_loss = (
+            result.energies.detach() - target_energy
+        ).square().mean()
+        total_loss = result.energies.new_zeros(())
+    force_loss = result.energies.new_zeros(())
+    if force_active:
         if result.forces is None or result.atom_mask is None:
             raise RuntimeError("bridge did not return requested SCC batch forces")
+        assert target_force_arrays is not None
         max_atoms = result.forces.shape[1]
         padded_target = np.zeros((len(structures), max_atoms, 3), dtype=np.float64)
         for index, array in enumerate(target_force_arrays):
@@ -601,10 +818,14 @@ def scc_train_batch_step(
         mask = result.atom_mask[..., None].to(dtype=result.forces.dtype)
         squared = (result.forces - target_force).square() * mask
         force_loss = squared.sum() / torch.clamp(mask.sum() * 3.0, min=1.0)
-        total_loss = total_loss + float(force_weight) * force_loss
+        total_loss = total_loss + force_weight * force_loss
 
-    total_loss.backward()
-    optimizer.step()
+    _checked_optimizer_step(
+        model,
+        optimizer,
+        total_loss,
+        context=_scc_batch_context(structures),
+    )
     return {
         "energy_loss": float(energy_loss.detach().cpu()),
         "force_loss": float(force_loss.detach().cpu()),
@@ -626,20 +847,7 @@ def scc_train_step_implicit(
     energy_weight: float = 1.0,
     backend: "XTBloomBackend | None" = None,
 ) -> dict[str, float]:
-    """Train one SCC frame with a CP-SCF/implicit-adjoint contraction.
-
-    ``residual_fn`` is supplied by a differentiable SCC backend and must
-    describe the converged density residual ``R(D, theta)``.  The native
-    xTBloom callback currently exposes the converged density but not its
-    device Jacobian, so this entry point is deliberately explicit: it fails
-    rather than silently falling back to unrolled or frozen-density training.
-    Once xTBloom exposes ``R``/Jacobian matvecs, the same optimizer contract
-    can be used without changing the model or loss code.
-
-    This helper currently supports an energy objective.  Analytic force
-    adjoints require an additional force Lagrangian and are kept separate from
-    the correctness-first finite-difference/native force paths.
-    """
+    """Train one SCC frame with a checked CP-SCF/implicit-adjoint update."""
 
     from .backend import StructureInput, XTBloomBackend
 
@@ -649,14 +857,14 @@ def scc_train_step_implicit(
         raise TypeError("structure must be a StructureInput")
     if not callable(residual_fn):
         raise TypeError("residual_fn must be callable")
+    _clear_training_gradients(model, optimizer)
+    energy_weight, force_weight = _validate_objective_weights(energy_weight, None)
+    assert force_weight is None
     if not np.isfinite(float(target_energy)):
         raise ValueError("target_energy must be finite")
-    if not np.isfinite(energy_weight) or energy_weight < 0.0:
-        raise ValueError("energy_weight must be finite and nonnegative")
     if backend is None:
         backend = XTBloomBackend(sc_bridge=bridge)
 
-    optimizer.zero_grad(set_to_none=True)
     result = bridge.self_consistent_torch(
         structure,
         correction_model=model,
@@ -671,20 +879,32 @@ def scc_train_step_implicit(
     target = torch.as_tensor(
         float(target_energy), device=result.energy.device, dtype=result.energy.dtype
     )
-    objective = float(energy_weight) * (result.energy - target).square().mean()
+    objective = energy_weight * (result.energy - target).square().mean()
+    context = _scc_context(structure, prefix="implicit SCC training frame")
+    _validate_training_loss(objective, context=context)
+    parameters = tuple(model.parameters())
+    trainable = tuple(parameter for parameter in parameters if parameter.requires_grad)
+    if not trainable:
+        raise RuntimeError(f"{context}: model has no trainable parameters")
     adjoint_result = implicit_adjoint_gradients(
         objective,
         result.state,
         residual_fn,
-        tuple(model.parameters()),
+        trainable,
         damping=damping,
     )
-    for parameter, gradient in zip(
-        model.parameters(), adjoint_result.parameter_gradients, strict=True
-    ):
-        if gradient is not None:
-            parameter.grad = gradient.detach().clone()
-    optimizer.step()
+    trainable_gradients = iter(adjoint_result.parameter_gradients)
+    all_gradients = tuple(
+        next(trainable_gradients) if parameter.requires_grad else None
+        for parameter in parameters
+    )
+    _checked_optimizer_step(
+        model,
+        optimizer,
+        objective,
+        context=context,
+        parameter_gradients=all_gradients,
+    )
     return {
         "energy_loss": float(((result.energy - target).square()).detach().cpu()),
         "total_loss": float(objective.detach().cpu()),

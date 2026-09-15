@@ -142,7 +142,7 @@ metrics = scc_train_step(
     bridge,
     structure,
     target_energy=reference_total_energy,
-    target_forces=reference_total_forces,  # optional; requests SCC finite differences
+    target_forces=reference_total_forces,  # optional; requested only when weighted
     optimizer=optimizer,
     backend=backend,
 )
@@ -153,6 +153,12 @@ metrics = scc_train_step(
 默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
 `6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
 `force_mode="native"` 后可使用下一段的解析 callback 导数。
+
+所有训练更新都会先清除旧梯度，检查目标和每个实际参与训练的梯度有限，
+确认后才调用 optimizer；冻结分支和当前目标未使用的参数会被明确跳过，
+非有限更新会带着 batch/SCC 状态和参数名报错且不会修改参数或优化器状态。
+当 `force_weight=0` 时，即使传入力标签也不会请求力导数或 SCC 位移
+stencil；`energy_weight=0` 可用于显式的力目标，但两个权重不能同时为零。
 
 对于多个不同原子数的体系，可以使用 `self_consistent_torch_batch` 和
 `scc_train_batch_step`。它们不会向 xTBloom 填充虚假 padding 原子，而是逐体系
