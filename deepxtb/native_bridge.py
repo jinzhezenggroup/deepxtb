@@ -62,6 +62,8 @@ class DifferentiableSCCResult:
     # Final callback density state, when the native backend exposed one.  This
     # is intentionally optional: it is the state input for a future native
     # residual/Jacobian provider used by ``implicit_adjoint_gradients``.
+    # Native-backed storage is copied before this state or its energy graph is
+    # retained, so it remains valid across later solves and context teardown.
     state: torch.Tensor | None = None
 
 
@@ -1056,8 +1058,17 @@ class NativeSCCBridge(SCCBridge):
                     f"(1, {atom_count}, {self.model.geometry_dim})"
                 )
                 return _STATUS_INVALID_ARGUMENT
+            # Native xTBloom may reuse the callback density buffer on the next
+            # SCC solve or release it when the context closes.  Only the
+            # retained energy graph crosses that callback lifetime, so give it
+            # an owned snapshot without copying short-lived callback inputs.
+            density_source = (
+                density_array.copy()
+                if phase == _PHASE_ENERGY and self._retain_energy_graph
+                else density_array
+            )
             density_tensor = torch.as_tensor(
-                density_array, device=device, dtype=dtype
+                density_source, device=device, dtype=dtype
             ).unsqueeze(0)
             if phase == _PHASE_ENERGY and self._retain_energy_graph:
                 # Keep the converged density as a live leaf for callers that
