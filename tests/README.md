@@ -1,40 +1,52 @@
 # DeepXTB test surfaces
 
-The test suite currently contains two different kinds of evidence that should
-not be conflated.
+The suite separates portable Python evidence from native xTBloom integration.
+An ordinary test run skips unavailable native capabilities; skipped native tests
+are never reported as native passes.
 
 ## Portable core
 
-`tests/test_core.py` is the current clean-checkout CI surface. It exercises the
-Python/model/training core without requiring a private xTBloom shared library or
-CUDA device.
-
-Run it with:
+`tests/test_core.py` exercises the Python/model/training core without a private
+xTBloom shared library or CUDA device. The CI job also runs the fake/public
+adapter tests in `tests/test_backend.py`, so a clean checkout checks both
+portable modules and the native-test skip boundary.
 
 ```bash
-pytest tests/test_core.py -q
+pytest tests/test_core.py tests/test_backend.py -q -rs
 ```
-
-The repository CI also runs Ruff and verifies that the installed package can be
-imported from outside the source checkout.
 
 ## Native integration
 
-`tests/test_backend.py` contains both fake/public-adapter tests and research
-native CPU/CUDA integration tests. At the current baseline, several native
-tests still use developer-specific xTBloom library paths in collection-time
-`skipif` conditions.
+Native tests are marked by capability:
 
-Therefore:
+- `native_cpu` requires the explicitly selected CPU xTBloom research library;
+- `native_cuda` requires the explicitly selected CUDA xTBloom research library
+  and a CUDA-capable PyTorch runtime.
 
-- a normal green core CI run is **not** native CPU validation;
-- skipped native tests are **not** passes;
-- CUDA compile/availability is **not** CUDA runtime evidence;
-- an explicit native-acceptance mode must not be advertised until the
-  hard-coded paths are replaced by centralized library discovery and the tests
-  are marked by capability.
+The canonical ENV01 settings are:
 
-The remaining work is tracked by issue #63: introduce explicit `native_cpu` and
-`native_cuda` markers, centralize library discovery through the supported ENV01
-contract, and add require-native modes that fail when requested infrastructure
-cannot execute.
+```bash
+export DEEPXTB_XTBLOOM_LIBRARY=/path/to/cpu/libxtbloom.so
+export DEEPXTB_XTBLOOM_CUDA_LIBRARY=/path/to/cuda/libxtbloom.so
+```
+
+Equivalent pytest options select the path. Conflicting option and environment
+values fail closed instead of guessing:
+
+```bash
+pytest -m native_cpu --native-library /path/to/cpu/libxtbloom.so
+pytest -m native_cuda --native-cuda-library /path/to/cuda/libxtbloom.so
+```
+
+Without a configured, existing library, marked tests skip with an explicit
+reason. Add `--require-native` to make an acceptance run fail instead:
+
+```bash
+pytest -m native_cpu --require-native --native-library /path/to/cpu/libxtbloom.so
+pytest -m native_cuda --require-native --native-cuda-library /path/to/cuda/libxtbloom.so
+```
+
+The test fixture passes the selected path to `NativeSCCBridge`; it does not
+guess a developer checkout or silently substitute `ToyBackend`. The production
+dependency doctor/discovery contract remains owned by issue #62. CUDA
+availability or compile-only evidence is not CUDA runtime validation.
