@@ -29,6 +29,8 @@ from deepxtb import (
     train_step,
 )
 
+pytestmark = pytest.mark.portable
+
 
 def test_implicit_adjoint_matches_converged_fixed_point_gradient() -> None:
     """The CP-SCF adjoint reproduces the derivative of a solved fixed point.

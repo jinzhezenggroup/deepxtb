@@ -20,6 +20,7 @@ from deepxtb import (
 )
 
 
+@pytest.mark.portable
 def test_xtbloom_public_adapter_maps_charge_spin_and_result(monkeypatch) -> None:
     calls: dict[str, object] = {}
 
@@ -510,12 +511,13 @@ def test_native_analytic_scc_force_is_differentiable(
     )
 
 
-@pytest.mark.native_cpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA PyTorch is unavailable")
+@pytest.mark.native_cpu_cuda
 def test_native_cuda_nn_staging_with_cpu_scc(
-    native_cpu_library: Path,
+    native_cpu_library: Path, native_cuda_runtime: bool
 ) -> None:
     """CUDA-resident NN parameters can stage through the CPU SCC callback."""
+
+    del native_cuda_runtime
 
     torch.manual_seed(20260835)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double().cuda()

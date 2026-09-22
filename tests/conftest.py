@@ -120,3 +120,15 @@ def native_cuda_library(request: pytest.FixtureRequest) -> Path:
     """Return the configured CUDA library or skip/fail according to the mode."""
 
     return _native_library(request.config, "cuda")
+
+
+@pytest.fixture(scope="session")
+def native_cuda_runtime(request: pytest.FixtureRequest) -> bool:
+    """Require a CUDA-capable PyTorch runtime with acceptance-mode semantics."""
+
+    if torch.cuda.is_available():
+        return True
+    message = "native CUDA runtime unavailable: CUDA PyTorch is unavailable"
+    if request.config.getoption("require_native"):
+        pytest.fail(message)
+    pytest.skip(message)

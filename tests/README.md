@@ -6,13 +6,13 @@ are never reported as native passes.
 
 ## Portable core
 
-`tests/test_core.py` exercises the Python/model/training core without a private
-xTBloom shared library or CUDA device. The CI job also runs the fake/public
-adapter tests in `tests/test_backend.py`, so a clean checkout checks both
-portable modules and the native-test skip boundary.
+Portable tests use the `portable` marker. `tests/test_core.py` exercises the
+Python/model/training core without a private xTBloom shared library or CUDA
+device; the marked fake/public adapter and capability-configuration tests cover
+the test harness without native dependencies.
 
 ```bash
-pytest tests/test_core.py tests/test_backend.py -q -rs
+pytest tests -m portable -q -rs
 ```
 
 ## Native integration
@@ -21,7 +21,9 @@ Native tests are marked by capability:
 
 - `native_cpu` requires the explicitly selected CPU xTBloom research library;
 - `native_cuda` requires the explicitly selected CUDA xTBloom research library
-  and a CUDA-capable PyTorch runtime.
+  and a CUDA-capable PyTorch runtime;
+- `native_cpu_cuda` requires the CPU xTBloom library and a CUDA-capable PyTorch
+  runtime for the host-staged CUDA-model test.
 
 The canonical ENV01 settings are:
 
@@ -36,6 +38,7 @@ values fail closed instead of guessing:
 ```bash
 pytest -m native_cpu --native-library /path/to/cpu/libxtbloom.so
 pytest -m native_cuda --native-cuda-library /path/to/cuda/libxtbloom.so
+pytest -m native_cpu_cuda --native-library /path/to/cpu/libxtbloom.so
 ```
 
 Without a configured, existing library, marked tests skip with an explicit
@@ -44,6 +47,7 @@ reason. Add `--require-native` to make an acceptance run fail instead:
 ```bash
 pytest -m native_cpu --require-native --native-library /path/to/cpu/libxtbloom.so
 pytest -m native_cuda --require-native --native-cuda-library /path/to/cuda/libxtbloom.so
+pytest -m native_cpu_cuda --require-native --native-library /path/to/cpu/libxtbloom.so
 ```
 
 The test fixture passes the selected path to `NativeSCCBridge`; it does not

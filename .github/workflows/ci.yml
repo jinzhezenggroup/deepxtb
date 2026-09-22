@@ -38,10 +38,8 @@ jobs:
       - name: Ruff
         run: ruff check deepxtb tests
 
-      - name: Run portable and capability-gated tests
-        # Native tests use explicit fixtures. Unavailable CPU/CUDA libraries
-        # are reported as skips rather than collection-time guesses.
-        run: pytest tests -q -rs
+      - name: Run portable core and fake-backend tests
+        run: pytest tests -m portable -q -rs
 
       - name: Verify installed package import
         run: |
