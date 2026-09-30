@@ -5,7 +5,7 @@ DeepXTB-SC-DPA4 的本地开发骨架。
 本项目以 xTBloom 为 SCC/GFN-xTB 后端，借鉴 DeepMD-kit DPA4/SeZM 的几何表示和条件 fitting，学习相对于 xTBloom 的神经网络能量修正。接口显式支持总电荷 `charge` 和自选自旋多重度 `multiplicity`。
 
 当前仓库处于本地研究实现阶段。严格 SCC 的 native callback、Python/PyTorch
-bridge，以及隔离副本 `/home/jzzeng/codes/xtbloom-deepxtb` 中的真正 CUDA
+bridge，以及隔离 xTBloom worktree 中的真正 CUDA
 device-side evaluator 均已跑通：支持 unrestricted alpha/beta Hamiltonian 势
 注入、变分能量修正、CUDA context-owned 权重上传和固定拓扑 SCC graph。完整
 DeepATB 108-function eigenspectrum descriptor、任意 DPA4 ghost-atom shell
@@ -219,20 +219,32 @@ metrics = scc_train_step_implicit(
 详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
 隔离目录和保密边界见 [ISOLATION.md](ISOLATION.md)。
 
+Native library selection is explicit. Set the canonical environment variable
+for the backend before constructing `NativeSCCBridge` or running a smoke tool;
+the bridge selects the CPU variable for `native_backend="cpu"` and the CUDA
+variable for either CUDA backend. An explicit `library_path` or `--library`
+must resolve to the same file as the selected variable.
+
+```bash
+export DEEPXTB_XTBLOOM_LIBRARY=/path/to/cpu/libxtbloom.so
+export DEEPXTB_XTBLOOM_CUDA_LIBRARY=/path/to/cuda/libxtbloom.so
+export DEEPXTB_DEEPMD_DATA_ROOT=/path/to/deepmd-kit/examples/nopbc/data
+```
+
 隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
 
 ```bash
-cmake -S /home/jzzeng/codes/xtbloom-deepxtb \
-  -B /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared \
+cmake -S "$XTBLOOM_DEEPXTB_ROOT" \
+  -B "$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared" \
   -DBUILD_SHARED_LIBS=ON \
   -DXTBLOOM_ENABLE_CUDA=OFF \
   -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
   -DXTBLOOM_BUILD_TESTS=OFF \
   -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=ON \
-  -DXTBLOOM_CPU_LINALG_LIBRARY=/home/jzzeng/miniconda3/lib/python3.13/site-packages/scipy_openblas32/lib/libscipy_openblas.so
-cmake --build /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared -j2
-/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/xtbloom_external_energy_callback_smoke
-/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/xtbloom_external_energy_projection_basis_smoke
+  -DXTBLOOM_CPU_LINALG_LIBRARY="$XTBLOOM_CPU_LINALG_LIBRARY"
+cmake --build "$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared" -j2
+"$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_callback_smoke"
+"$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_projection_basis_smoke"
 ```
 
 本地检查：
@@ -250,11 +262,9 @@ xTBloom 的 bohr/Hartree，并根据中性体系电子数选择最小合法多�
 ```bash
 srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
   --time=00:10:00 bash -lc \
-  'LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:$LD_LIBRARY_PATH \
-   PYTHONPATH=/home/jzzeng/codes/deepxtb \
-   python /home/jzzeng/codes/deepxtb/tools/test_deepmd_nopbc.py \
-   --library \
-   /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so'
+  'LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH \
+   PYTHONPATH=$DEEPXTB_ROOT \
+   python $DEEPXTB_ROOT/tools/test_deepmd_nopbc.py'
 ```
 
 默认零权重模型用于验证 device evaluator 与 baseline 的数值一致性；加上
@@ -267,9 +277,9 @@ srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
 保持 PyTorch 计算图，包含解析几何/overlap 投影力，并检查梯度与参数更新：
 
 ```bash
-PYTHONPATH=/home/jzzeng/codes/deepxtb \
-LD_LIBRARY_PATH=/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared:$LD_LIBRARY_PATH \
-python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py
+PYTHONPATH=$DEEPXTB_ROOT \
+LD_LIBRARY_PATH=$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared:$LD_LIBRARY_PATH \
+python $DEEPXTB_ROOT/tools/train_deepmd_nopbc.py
 ```
 
 `cuda-device` 现在支持 energy 训练，以及不依赖坐标位移的 device-resident
@@ -283,11 +293,10 @@ stationary gradient）。force objective 的参数-力混合导数目前仍保�
 ```bash
 srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
   --time=00:10:00 bash -lc \
-  'PYTHONPATH=/home/jzzeng/codes/deepxtb \
-   LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
-   python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py \
-   --native-backend cuda-host-staged \
-   --library /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so'
+  'PYTHONPATH=$DEEPXTB_ROOT \
+   LD_LIBRARY_PATH=$CUDA_HOME/lib64:$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
+   python $DEEPXTB_ROOT/tools/train_deepmd_nopbc.py \
+   --native-backend cuda-host-staged'
 ```
 
 若只训练能量，可直接让 SCC 和参数梯度都走 device-side evaluator：
@@ -295,11 +304,10 @@ srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
 ```bash
 srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
   --time=00:10:00 bash -lc \
-  'PYTHONPATH=/home/jzzeng/codes/deepxtb \
-   LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
-   python /home/jzzeng/codes/deepxtb/tools/train_deepmd_nopbc.py \
+  'PYTHONPATH=$DEEPXTB_ROOT \
+   LD_LIBRARY_PATH=$CUDA_HOME/lib64:$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-cuda129-shared:$LD_LIBRARY_PATH \
+   python $DEEPXTB_ROOT/tools/train_deepmd_nopbc.py \
    --native-backend cuda-device \
-   --library /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so \
    --steps 2'
 ```
 

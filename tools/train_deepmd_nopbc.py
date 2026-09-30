@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,7 @@ from deepxtb import (
     NativeSCCBridge,
     StructureInput,
     fit_atomic_energy_offsets,
+    resolve_native_library,
     scc_train_batch_step,
 )
 
@@ -87,14 +89,16 @@ def main() -> int:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path("/home/jzzeng/codes/deepmd-kit/examples/nopbc/data"),
+        default=None,
+        help="DeepMD data root; defaults to DEEPXTB_DEEPMD_DATA_ROOT",
     )
     parser.add_argument(
         "--library",
         type=Path,
-        default=Path(
-            "/home/jzzeng/codes/xtbloom-deepxtb/"
-            "build-deepxtb-shared/libxtbloom.so"
+        default=None,
+        help=(
+            "xTBloom library; defaults to DEEPXTB_XTBLOOM_LIBRARY for CPU or "
+            "DEEPXTB_XTBLOOM_CUDA_LIBRARY for CUDA backends"
         ),
     )
     parser.add_argument(
@@ -139,14 +143,27 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
-    if not args.library.is_file():
-        parser.error(f"xTBloom library does not exist: {args.library}")
+    data_root = args.data_root or (
+        Path(os.environ["DEEPXTB_DEEPMD_DATA_ROOT"])
+        if os.environ.get("DEEPXTB_DEEPMD_DATA_ROOT")
+        else None
+    )
+    if data_root is None:
+        parser.error(
+            "set --data-root or DEEPXTB_DEEPMD_DATA_ROOT; refusing a "
+            "developer-specific default path"
+        )
+    library_kind = "cpu" if args.native_backend == "cpu" else "cuda"
+    try:
+        library = resolve_native_library(args.library, kind=library_kind)
+    except (TypeError, ValueError, OSError) as exc:
+        parser.error(str(exc))
     if args.steps < 1:
         parser.error("--steps must be positive")
 
     names_and_frames = [("C3H3O4", args.frame), ("C4H3O1", args.frame + 3)]
     loaded = [
-        _load_frame(args.data_root, name, frame)
+        _load_frame(data_root, name, frame)
         for name, frame in names_and_frames
     ]
     structures = [item[0] for item in loaded]
@@ -168,7 +185,7 @@ def main() -> int:
             parameter.mul_(1.0e-3)
     bridge = NativeSCCBridge(
         model,
-        library_path=str(args.library),
+        library_path=str(library),
         native_backend=args.native_backend,
         device_training=args.native_backend == "cuda-device",
         force_mode="native",
@@ -189,7 +206,7 @@ def main() -> int:
             ("C4H3O1", args.frame + 3),
         ]
         offset_loaded = [
-            _load_frame(args.data_root, name, frame)
+            _load_frame(data_root, name, frame)
             for name, frame in offset_names_and_frames
         ]
         baseline_energies = [

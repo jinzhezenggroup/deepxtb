@@ -15,8 +15,7 @@ import ctypes
 import os
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 import torch
@@ -24,6 +23,7 @@ import torch
 from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
+from .native_config import resolve_native_library
 from .state import ChargeSpinCondition
 
 _STATUS_SUCCESS = 0
@@ -352,8 +352,10 @@ class NativeSCCBridge(SCCBridge):
     """Synchronous Python evaluator attached to the isolated xTBloom hook.
 
     Parameters are deliberately explicit because this bridge is a research
-    adapter, not a wheel-level xTBloom integration. ``library_path`` should
-    point to a shared build of ``xtbloom-deepxtb`` configured with CPU BLAS.
+    adapter, not a wheel-level xTBloom integration. ``library_path`` may point
+    to a shared build of ``xtbloom-deepxtb``; when omitted, the canonical
+    ``DEEPXTB_XTBLOOM_LIBRARY`` or ``DEEPXTB_XTBLOOM_CUDA_LIBRARY`` variable is
+    selected from ``native_backend``.
     The native SCC callback itself is CPU-only, but the PyTorch correction
     model may live on CUDA; callback staging then moves the small native AO
     tensors to the selected CUDA device and copies potentials back to host.
@@ -480,7 +482,8 @@ class NativeSCCBridge(SCCBridge):
         # enables graph retention for energy-phase callbacks so the converged
         # correction can be spliced back onto the native scalar result.
         self._retain_energy_graph = False
-        self._library = self._load_library(library_path)
+        library_kind = "cpu" if native_backend == "cpu" else "cuda"
+        self._library = self._load_library(library_path, kind=library_kind)
         self._configure_library()
         self._callback = _CallbackType(self._callback_entry)
         self._context = self._create_context()
@@ -495,40 +498,20 @@ class NativeSCCBridge(SCCBridge):
             self._check_status(status, "installing DeepXTB callback")
 
     @staticmethod
-    def _load_library(path: str | os.PathLike[str] | None) -> ctypes.CDLL:
-        """Load the private shared library without importing the public package."""
+    def _load_library(
+        path: str | os.PathLike[str] | None,
+        *,
+        kind: Literal["cpu", "cuda"] = "cpu",
+    ) -> ctypes.CDLL:
+        """Load the explicitly selected private shared library."""
 
-        candidates: list[Path] = []
-        if path is not None:
-            candidates.append(Path(path))
-        for value in (
-            os.environ.get("DEEPXTB_XTBLOOM_LIBRARY"),
-            os.environ.get("XTBLOOM_LIBRARY"),
-        ):
-            if value:
-                candidates.append(Path(value))
-        candidates.extend(
-            Path(value)
-            for value in (
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/libxtbloom.so",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/libxtbloom.dylib",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb/libxtbloom.so",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb/libxtbloom.dylib",
-            )
-        )
-        for candidate in candidates:
-            if candidate.is_file():
-                try:
-                    return ctypes.CDLL(str(candidate.resolve()))
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"could not load xTBloom library {candidate}: {exc}"
-                    ) from exc
-        rendered = ", ".join(str(candidate) for candidate in candidates)
-        raise FileNotFoundError(
-            "no shared xtbloom-deepxtb library found; set DEEPXTB_XTBLOOM_LIBRARY "
-            f"(checked: {rendered})"
-        )
+        candidate = resolve_native_library(path, kind=kind)
+        try:
+            return ctypes.CDLL(str(candidate))
+        except OSError as exc:
+            raise RuntimeError(
+                f"could not load {kind} xTBloom library {candidate}: {exc}"
+            ) from exc
 
     def _configure_library(self) -> None:
         library = self._library
