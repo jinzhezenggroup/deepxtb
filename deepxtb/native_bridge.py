@@ -23,7 +23,7 @@ import torch
 from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
-from .native_config import resolve_native_library
+from .native_config import load_native_library
 from .state import ChargeSpinCondition
 
 _STATUS_SUCCESS = 0
@@ -483,7 +483,11 @@ class NativeSCCBridge(SCCBridge):
         # correction can be spliced back onto the native scalar result.
         self._retain_energy_graph = False
         library_kind = "cpu" if native_backend == "cpu" else "cuda"
-        self._library = self._load_library(library_path, kind=library_kind)
+        self._library = self._load_library(
+            library_path,
+            kind=library_kind,
+            require_device_symbols=native_backend == "cuda-device",
+        )
         self._configure_library()
         self._callback = _CallbackType(self._callback_entry)
         self._context = self._create_context()
@@ -502,16 +506,15 @@ class NativeSCCBridge(SCCBridge):
         path: str | os.PathLike[str] | None,
         *,
         kind: Literal["cpu", "cuda"] = "cpu",
+        require_device_symbols: bool = False,
     ) -> ctypes.CDLL:
         """Load the explicitly selected private shared library."""
 
-        candidate = resolve_native_library(path, kind=kind)
-        try:
-            return ctypes.CDLL(str(candidate))
-        except OSError as exc:
-            raise RuntimeError(
-                f"could not load {kind} xTBloom library {candidate}: {exc}"
-            ) from exc
+        return load_native_library(
+            path,
+            kind=kind,
+            require_device_symbols=require_device_symbols,
+        )
 
     def _configure_library(self) -> None:
         library = self._library
@@ -556,21 +559,22 @@ class NativeSCCBridge(SCCBridge):
             ctypes.c_void_p,
         ]
         library.xtbloom_context_set_external_energy_callback.restype = ctypes.c_int32
-        library.xtbloom_context_set_external_energy_device_model.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_DeviceModel),
-        ]
-        library.xtbloom_context_set_external_energy_device_model.restype = (
-            ctypes.c_int32
-        )
-        library.xtbloom_context_copy_external_energy_device_gradients.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_double),
-            ctypes.c_int64,
-        ]
-        library.xtbloom_context_copy_external_energy_device_gradients.restype = (
-            ctypes.c_int32
-        )
+        if self.native_backend == "cuda-device":
+            library.xtbloom_context_set_external_energy_device_model.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_DeviceModel),
+            ]
+            library.xtbloom_context_set_external_energy_device_model.restype = (
+                ctypes.c_int32
+            )
+            library.xtbloom_context_copy_external_energy_device_gradients.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int64,
+            ]
+            library.xtbloom_context_copy_external_energy_device_gradients.restype = (
+                ctypes.c_int32
+            )
 
     def _install_device_model(self, *, training: bool | None = None) -> None:
         """Flatten and upload the checkpoint, optionally enabling gradients."""

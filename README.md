@@ -231,6 +231,18 @@ export DEEPXTB_XTBLOOM_CUDA_LIBRARY=/path/to/cuda/libxtbloom.so
 export DEEPXTB_DEEPMD_DATA_ROOT=/path/to/deepmd-kit/examples/nopbc/data
 ```
 
+Run the dependency doctor before a native calculation. It reports the loaded
+library path, SHA-256 identity, required CPU symbols, optional CUDA symbols and
+an actionable failure reason without starting SCC:
+
+```bash
+python -m deepxtb.native_doctor --kind cpu --json
+```
+
+The doctor is a preflight check. A usable symbol set does not by itself count
+as native SCC or numerical validation; those checks still require the pinned
+published xTBloom build and the requested runtime.
+
 隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
 
 ```bash
