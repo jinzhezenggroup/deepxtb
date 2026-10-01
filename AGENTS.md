@@ -26,7 +26,7 @@ repository rules, higher-priority instructions, or required scientific
 validation.
 
 Before changing architecture or scientific semantics, also read `README.md`,
-`DESIGN.md`, and `ISOLATION.md`. Do not publish, overwrite, or silently depend
+`DESIGN.md`. Do not publish, overwrite, or silently depend
 on unpublished modifications from sibling xTBloom or deepmd-kit worktrees.
 GitHub `main` and the active issue are the source of truth for repository work.
 

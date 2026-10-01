@@ -13,11 +13,11 @@ Run this script on a GPU through Slurm, for example::
 
     srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
       --time=00:10:00 bash -lc \
-      'LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64:$LD_LIBRARY_PATH \
-       PYTHONPATH=/home/jzzeng/codes/deepxtb \
+      'LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH \
+       PYTHONPATH=$DEEPXTB_ROOT \
        python tools/test_deepmd_nopbc.py \
        --library \
-       /home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-cuda129-shared/libxtbloom.so'
+       $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-cuda129-shared/libxtbloom.so'
 
 The odd-electron C3H3O4 and C4H3O1 systems are assigned multiplicity 2;
 the data files do not carry charge/multiplicity metadata, so this is an
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,11 @@ from deepxtb import DeepXTBDPA4Model, NativeSCCBridge, StructureInput
 ANGSTROM_TO_BOHR = 1.8897259886
 EV_TO_HARTREE = 1.0 / 27.211386245988
 KELVIN_TO_HARTREE = 3.166808578545117e-6
+
+
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name)
+    return Path(value) if value else None
 
 
 def _atomic_numbers(system_dir: Path) -> np.ndarray:
@@ -162,15 +168,13 @@ def main() -> int:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path("/home/jzzeng/codes/deepmd-kit/examples/nopbc/data"),
+        default=_env_path("DEEPXTB_DEEPMD_DATA_ROOT"),
     )
     parser.add_argument(
         "--library",
         type=Path,
-        default=Path(
-            "/home/jzzeng/codes/xtbloom-deepxtb/"
-            "build-deepxtb-cuda129-shared/libxtbloom.so"
-        ),
+        default=(_env_path("DEEPXTB_XTBLOOM_CUDA_LIBRARY")
+                 or _env_path("DEEPXTB_XTBLOOM_LIBRARY")),
     )
     parser.add_argument("--frame", type=int, default=0)
     parser.add_argument("--max-scc-iterations", type=int, default=1000)
@@ -195,6 +199,10 @@ def main() -> int:
         help="system directory name; repeat to select a subset (default: all)",
     )
     args = parser.parse_args()
+    if args.data_root is None:
+        parser.error("set --data-root or DEEPXTB_DEEPMD_DATA_ROOT")
+    if args.library is None:
+        parser.error("set --library or DEEPXTB_XTBLOOM_CUDA_LIBRARY")
     if not args.library.is_file():
         parser.error(f"xTBloom library does not exist: {args.library}")
     names = args.systems or ["C1H4O2", "C3H3O4", "C4H3O1"]

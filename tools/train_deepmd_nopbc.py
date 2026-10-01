@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +35,11 @@ from deepxtb import (
 ANGSTROM_TO_BOHR = 1.8897259886
 EV_TO_HARTREE = 1.0 / 27.211386245988
 KELVIN_TO_HARTREE = 3.166808578545117e-6
+
+
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name)
+    return Path(value) if value else None
 
 
 def _load_frame(
@@ -87,15 +93,12 @@ def main() -> int:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path("/home/jzzeng/codes/deepmd-kit/examples/nopbc/data"),
+        default=_env_path("DEEPXTB_DEEPMD_DATA_ROOT"),
     )
     parser.add_argument(
         "--library",
         type=Path,
-        default=Path(
-            "/home/jzzeng/codes/xtbloom-deepxtb/"
-            "build-deepxtb-shared/libxtbloom.so"
-        ),
+        default=_env_path("DEEPXTB_XTBLOOM_LIBRARY"),
     )
     parser.add_argument(
         "--native-backend",
@@ -139,6 +142,10 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    if args.data_root is None:
+        parser.error("set --data-root or DEEPXTB_DEEPMD_DATA_ROOT")
+    if args.library is None:
+        parser.error("set --library or DEEPXTB_XTBLOOM_LIBRARY")
     if not args.library.is_file():
         parser.error(f"xTBloom library does not exist: {args.library}")
     if args.steps < 1:

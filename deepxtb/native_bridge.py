@@ -507,15 +507,6 @@ class NativeSCCBridge(SCCBridge):
         ):
             if value:
                 candidates.append(Path(value))
-        candidates.extend(
-            Path(value)
-            for value in (
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/libxtbloom.so",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb-shared/libxtbloom.dylib",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb/libxtbloom.so",
-                "/home/jzzeng/codes/xtbloom-deepxtb/build-deepxtb/libxtbloom.dylib",
-            )
-        )
         for candidate in candidates:
             if candidate.is_file():
                 try:
