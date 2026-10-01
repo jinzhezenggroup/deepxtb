@@ -27,6 +27,15 @@ from .native_bridge import (
     DifferentiableSCCResult,
     NativeSCCBridge,
 )
+from .reference_data import (
+    BOHR_PER_ANGSTROM,
+    HARTREE_PER_EV,
+    ReferenceDataset,
+    ReferenceFrame,
+    load_reference_dataset,
+    load_reference_frames,
+    save_reference_dataset,
+)
 from .state import ChargeSpinCondition, validate_electronic_state
 from .toy import ToyBackend
 from .training import (
@@ -46,6 +55,7 @@ from .training import (
 
 __all__ = [
     "BackendResult",
+    "BOHR_PER_ANGSTROM",
     "AtomicEnergyOffsetFit",
     "ChargeSpinCondition",
     "CorrectionResult",
@@ -55,9 +65,12 @@ __all__ = [
     "DeepXTBDPA4Model",
     "DeepXTBResult",
     "FeatureSet",
+    "HARTREE_PER_EV",
     "ImplicitAdjointResult",
     "PDMDescriptor",
     "NativeSCCBridge",
+    "ReferenceDataset",
+    "ReferenceFrame",
     "SCCBridge",
     "StructureInput",
     "ToyBackend",
@@ -73,12 +86,15 @@ __all__ = [
     "fit_atomic_energy_offsets",
     "load_training_frame",
     "load_training_frames",
+    "load_reference_dataset",
+    "load_reference_frames",
     "make_charge_spin_descriptor",
     "implicit_adjoint_gradients",
     "predict_energy_force",
     "radial_feature_dim",
     "radial_geometry_features",
     "save_training_frame",
+    "save_reference_dataset",
     "scc_train_batch_step",
     "scc_train_step",
     "scc_train_step_implicit",

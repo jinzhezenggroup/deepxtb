@@ -318,3 +318,39 @@ srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
 如需在 device-side 路径训练力，在同一命令追加 `--force-training`；训练会启用
 完整 SCC 中心差分 stencil 作为混合二阶导 fallback，适合小分子 correctness
 smoke test。直接推理解析力则使用 `force_mode="native"`。
+
+### Structure/reference manifests
+
+The DATA01 reader stores molecular structures and total reference labels in a
+versioned JSON manifest with one numeric NPZ file per frame. It is separate
+from the legacy feature/delta training-frame format.
+
+Loaded arrays are normalized to bohr, Hartree, and Hartree/bohr. Source
+metadata must state the method, source/version, units, energy kind, and
+electronic temperature; charge and multiplicity are explicit integer inputs.
+
+    from deepxtb import ReferenceFrame, load_reference_dataset, save_reference_dataset
+
+    frame = ReferenceFrame.from_arrays(
+        frame_id="water-000",
+        group_id="water",
+        atomic_numbers=[8, 1, 1],
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.95, 0.0], [0.0, -0.95, 0.0]],
+        charge=0,
+        multiplicity=1,
+        method="reference-method",
+        source="published-source",
+        source_version="v1",
+        position_unit="angstrom",
+        energy=-75.0,
+        energy_unit="eV",
+        electronic_temperature=0.0,
+    )
+    manifest = save_reference_dataset([frame], "dataset")
+    loaded = load_reference_dataset(manifest, require_energy=True)
+
+Force labels can be supplied in eV/angstrom or Hartree/bohr. If a source
+stores gradients, set force_convention="gradient" so the reader applies the
+force sign conversion. Unlabeled prediction frames keep energy and forces
+absent; requested training labels are checked explicitly. The strict reader
+rejects correction/delta labels and legacy feature NPZ files.
