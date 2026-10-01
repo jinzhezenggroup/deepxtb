@@ -113,7 +113,7 @@ a complete scientific gate.
 
 ## Isolation
 
-Follow `ISOLATION.md`. Do not commit credentials, private binary libraries,
+Do not commit credentials, private binary libraries,
 developer-specific absolute paths, or unpublished sibling-worktree changes.
 Do not silently replace a missing native dependency with `ToyBackend` and call
 the native acceptance criterion satisfied.

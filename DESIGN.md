@@ -16,8 +16,7 @@ E(R,D;Q,M)=E_{\mathrm{xTBloom}}(R,D;Q,M)+E_{\mathrm{NN}}(R,D;Q,M)+E_{\mathrm{ele
 
 已实现 Python 数学核心：电荷/多重度校验、charge/spin 投影密度描述符、
 DPA4-inspired fitting head、`dE/dD` 及 alpha/beta AO 势转换、冻结密度力收缩，
-以及可微的径向参考几何特征和无依赖 toy 基线。隔离 xTBloom worktree
-已接入并验证第一版 CPU native SCC callback：
+以及可微的径向参考几何特征和无依赖 toy 基线。隔离 xTBloom worktree 已接入并验证第一版 CPU native SCC callback：
 每轮 eigensolve 前注入 alpha/beta NN AO 势，eigensolve 后加入变分 NN 能量，
 并在原生 stationary force 组合后提供独立 force callback；unrestricted 两通道
 及 shell metadata smoke test 已通过。研究用
