@@ -231,6 +231,25 @@ export DEEPXTB_XTBLOOM_CUDA_LIBRARY="$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-cuda129
 export XTBLOOM_CPU_LINALG_LIBRARY=/path/to/libscipy_openblas.so
 ```
 
+Native library selection is explicit. Set the canonical environment variable
+for the backend before constructing `NativeSCCBridge` or running a smoke tool;
+the bridge selects the CPU variable for `native_backend="cpu"` and the CUDA
+variable for either CUDA backend. An explicit `library_path` or `--library`
+must resolve to the same file as the selected variable.
+
+Run the dependency doctor before a native calculation. It reports the loaded
+library path, SHA-256 identity, required CPU symbols, optional CUDA symbols,
+CPU initializer ABI checks (`struct_size` and `api_version`), and an actionable
+failure reason without starting SCC:
+
+```bash
+python -m deepxtb.native_doctor --kind cpu --json
+```
+
+The doctor is a preflight check. A usable symbol set does not by itself count
+as native SCC or numerical validation; those checks still require the pinned
+published xTBloom build and the requested runtime.
+
 隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
 
 ```bash

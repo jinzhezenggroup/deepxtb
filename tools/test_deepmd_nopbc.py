@@ -15,9 +15,7 @@ Run this script on a GPU through Slurm, for example::
       --time=00:10:00 bash -lc \
       'LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH \
        PYTHONPATH=$DEEPXTB_ROOT \
-       python tools/test_deepmd_nopbc.py \
-       --library \
-       $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-cuda129-shared/libxtbloom.so'
+       python $DEEPXTB_ROOT/tools/test_deepmd_nopbc.py'
 
 The odd-electron C3H3O4 and C4H3O1 systems are assigned multiplicity 2;
 the data files do not carry charge/multiplicity metadata, so this is an
@@ -35,16 +33,16 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from deepxtb import DeepXTBDPA4Model, NativeSCCBridge, StructureInput
+from deepxtb import (
+    DeepXTBDPA4Model,
+    NativeSCCBridge,
+    StructureInput,
+    resolve_native_library,
+)
 
 ANGSTROM_TO_BOHR = 1.8897259886
 EV_TO_HARTREE = 1.0 / 27.211386245988
 KELVIN_TO_HARTREE = 3.166808578545117e-6
-
-
-def _env_path(name: str) -> Path | None:
-    value = os.environ.get(name)
-    return Path(value) if value else None
 
 
 def _atomic_numbers(system_dir: Path) -> np.ndarray:
@@ -168,13 +166,14 @@ def main() -> int:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=_env_path("DEEPXTB_DEEPMD_DATA_ROOT"),
+        default=None,
+        help="DeepMD data root; defaults to DEEPXTB_DEEPMD_DATA_ROOT",
     )
     parser.add_argument(
         "--library",
         type=Path,
-        default=(_env_path("DEEPXTB_XTBLOOM_CUDA_LIBRARY")
-                 or _env_path("DEEPXTB_XTBLOOM_LIBRARY")),
+        default=None,
+        help="CUDA xTBloom library; defaults to DEEPXTB_XTBLOOM_CUDA_LIBRARY",
     )
     parser.add_argument("--frame", type=int, default=0)
     parser.add_argument("--max-scc-iterations", type=int, default=1000)
@@ -199,21 +198,29 @@ def main() -> int:
         help="system directory name; repeat to select a subset (default: all)",
     )
     args = parser.parse_args()
-    if args.data_root is None:
-        parser.error("set --data-root or DEEPXTB_DEEPMD_DATA_ROOT")
-    if args.library is None:
-        parser.error("set --library or DEEPXTB_XTBLOOM_CUDA_LIBRARY")
-    if not args.library.is_file():
-        parser.error(f"xTBloom library does not exist: {args.library}")
+    data_root = args.data_root or (
+        Path(os.environ["DEEPXTB_DEEPMD_DATA_ROOT"])
+        if os.environ.get("DEEPXTB_DEEPMD_DATA_ROOT")
+        else None
+    )
+    if data_root is None:
+        parser.error(
+            "set --data-root or DEEPXTB_DEEPMD_DATA_ROOT; refusing a "
+            "developer-specific default path"
+        )
+    try:
+        library = resolve_native_library(args.library, kind="cuda")
+    except (TypeError, ValueError, OSError) as exc:
+        parser.error(str(exc))
     names = args.systems or ["C1H4O2", "C3H3O4", "C4H3O1"]
     failed = False
     for name in names:
-        system_dir = args.data_root / name
+        system_dir = data_root / name
         try:
             result = _one_frame(
                 system_dir,
                 args.frame,
-                library=str(args.library),
+                library=str(library),
                 max_scc_iterations=args.max_scc_iterations,
                 electronic_temperature=(
                     args.electronic_temperature * KELVIN_TO_HARTREE

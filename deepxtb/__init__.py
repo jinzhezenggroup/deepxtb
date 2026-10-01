@@ -27,6 +27,18 @@ from .native_bridge import (
     DifferentiableSCCResult,
     NativeSCCBridge,
 )
+from .native_config import (
+    NATIVE_ABI_VERSION,
+    NativeABICheck,
+    NativeLibraryError,
+    NativeLibraryReport,
+    NativeLibrarySelection,
+    inspect_native_library,
+    load_native_library,
+    native_library_environment,
+    resolve_native_library,
+    select_native_library,
+)
 from .state import ChargeSpinCondition, validate_electronic_state
 from .toy import ToyBackend
 from .training import (
@@ -56,6 +68,11 @@ __all__ = [
     "DeepXTBResult",
     "FeatureSet",
     "ImplicitAdjointResult",
+    "NATIVE_ABI_VERSION",
+    "NativeABICheck",
+    "NativeLibraryError",
+    "NativeLibraryReport",
+    "NativeLibrarySelection",
     "PDMDescriptor",
     "NativeSCCBridge",
     "SCCBridge",
@@ -74,10 +91,15 @@ __all__ = [
     "load_training_frame",
     "load_training_frames",
     "make_charge_spin_descriptor",
+    "native_library_environment",
+    "inspect_native_library",
+    "load_native_library",
     "implicit_adjoint_gradients",
     "predict_energy_force",
     "radial_feature_dim",
     "radial_geometry_features",
+    "resolve_native_library",
+    "select_native_library",
     "save_training_frame",
     "scc_train_batch_step",
     "scc_train_step",
