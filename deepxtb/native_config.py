@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-from .native_abi import NATIVE_ABI_VERSION, _CPU_ABI_SPECS
+from .native_abi import _CPU_ABI_SPECS, NATIVE_ABI_VERSION
 
 NativeLibraryKind = Literal["cpu", "cuda"]
 
