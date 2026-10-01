@@ -46,6 +46,10 @@ _FORCE_UNIT_ALIASES = {
     "electronvolt/angstrom": "ev/angstrom",
 }
 _ALLOWED_FORCE_CONVENTIONS = {"force", "gradient"}
+_TEMPERATURE_UNIT_ALIASES = {
+    "kelvin": "kelvin",
+    "k": "kelvin",
+}
 
 
 def _unit_key(value: object, *, name: str) -> str:
@@ -158,6 +162,16 @@ def _temperature(value: object) -> float:
     return result
 
 
+def _temperature_unit(value: object) -> str:
+    key = _unit_key(value, name="electronic_temperature_unit")
+    try:
+        return _TEMPERATURE_UNIT_ALIASES[key]
+    except KeyError as exc:
+        raise ValueError(
+            "electronic_temperature_unit must be kelvin"
+        ) from exc
+
+
 def _energy(value: object | None) -> float | None:
     if value is None:
         return None
@@ -248,6 +262,7 @@ class ReferenceFrame:
     source_version: str
     energy_kind: str
     electronic_temperature: float
+    electronic_temperature_unit: str = "kelvin"
     metadata: Mapping[str, Any] = field(default_factory=dict)
     source_units: Mapping[str, Any] = field(default_factory=dict)
 
@@ -273,6 +288,7 @@ class ReferenceFrame:
                 "labels belong to the legacy training-frame format"
             )
         temperature = _temperature(self.electronic_temperature)
+        temperature_unit = _temperature_unit(self.electronic_temperature_unit)
         metadata = _json_mapping(self.metadata, name="metadata")
         source_units = _json_mapping(self.source_units, name="source_units")
         if not source_units:
@@ -281,6 +297,7 @@ class ReferenceFrame:
                 "energy": "hartree",
                 "forces": "hartree/bohr" if forces is not None else None,
                 "force_convention": "force" if forces is not None else None,
+                "electronic_temperature": temperature_unit,
             }
         object.__setattr__(self, "frame_id", frame_id)
         object.__setattr__(self, "group_id", group_id)
@@ -295,6 +312,7 @@ class ReferenceFrame:
         object.__setattr__(self, "source_version", source_version)
         object.__setattr__(self, "energy_kind", energy_kind)
         object.__setattr__(self, "electronic_temperature", temperature)
+        object.__setattr__(self, "electronic_temperature_unit", temperature_unit)
         object.__setattr__(self, "metadata", metadata)
         object.__setattr__(self, "source_units", source_units)
 
@@ -313,6 +331,7 @@ class ReferenceFrame:
         source_version: str,
         position_unit: str,
         electronic_temperature: object,
+        electronic_temperature_unit: str = "kelvin",
         energy: object | None = None,
         energy_unit: str = "hartree",
         forces: object | None = None,
@@ -335,6 +354,9 @@ class ReferenceFrame:
             if force_convention is None
             else _text(force_convention, name="force_convention").lower()
         )
+        normalized_temperature_unit = _temperature_unit(
+            electronic_temperature_unit
+        )
         charge_value = _exact_int(charge, name="charge")
         multiplicity_value = _exact_int(
             multiplicity, name="multiplicity", positive=True
@@ -350,6 +372,7 @@ class ReferenceFrame:
             "energy": normalized_energy_unit,
             "forces": normalized_force_unit,
             "force_convention": normalized_convention,
+            "electronic_temperature": normalized_temperature_unit,
         }
         return cls(
             frame_id=frame_id,
@@ -367,6 +390,7 @@ class ReferenceFrame:
             source_version=source_version,
             energy_kind=energy_kind,
             electronic_temperature=electronic_temperature,
+            electronic_temperature_unit=normalized_temperature_unit,
             metadata=metadata,
             source_units=source_units,
         )
@@ -410,6 +434,9 @@ class ReferenceDataset(Sequence[ReferenceFrame]):
             raise ValueError("reference dataset must contain at least one frame")
         if any(not isinstance(frame, ReferenceFrame) for frame in frames):
             raise TypeError("frames must contain ReferenceFrame objects")
+        frame_ids = [frame.frame_id for frame in frames]
+        if len(set(frame_ids)) != len(frame_ids):
+            raise ValueError("frame IDs must be unique")
         metadata = _json_mapping(self.metadata, name="metadata")
         if int(self.schema_version) != REFERENCE_SCHEMA_VERSION:
             raise ValueError("unsupported reference dataset schema version")
@@ -457,7 +484,20 @@ def _safe_array_path(root: Path, value: object) -> Path:
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError("arrays must be a relative path inside the manifest directory")
-    path = root / relative
+    root = root.resolve()
+    candidate = root / relative
+    try:
+        path = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"reference array file does not exist: {candidate}"
+        ) from exc
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            "arrays must resolve to a file inside the manifest directory"
+        ) from exc
     if not path.is_file():
         raise FileNotFoundError(f"reference array file does not exist: {path}")
     return path
@@ -494,7 +534,7 @@ def _load_npz(path: Path) -> dict[str, np.ndarray]:
 
 
 def save_reference_dataset(
-    frames: Sequence[ReferenceFrame],
+    frames: Sequence[ReferenceFrame] | ReferenceDataset,
     output: str | Path,
     *,
     metadata: Mapping[str, Any] | None = None,
@@ -507,6 +547,9 @@ def save_reference_dataset(
     overwrite=True.
     """
 
+    inherited_metadata = (
+        frames.metadata if isinstance(frames, ReferenceDataset) else None
+    )
     frame_list = list(frames)
     if not frame_list:
         raise ValueError("frames must contain at least one member")
@@ -560,6 +603,7 @@ def save_reference_dataset(
                 ),
                 "energy_kind": frame.energy_kind,
                 "electronic_temperature": frame.electronic_temperature,
+                "electronic_temperature_unit": frame.electronic_temperature_unit,
                 "metadata": dict(frame.metadata),
                 "source_units": dict(frame.source_units),
             }
@@ -567,7 +611,10 @@ def save_reference_dataset(
     manifest = {
         "format": "deepxtb-reference",
         "schema_version": REFERENCE_SCHEMA_VERSION,
-        "metadata": _json_mapping(metadata, name="metadata"),
+        "metadata": _json_mapping(
+            inherited_metadata if metadata is None else metadata,
+            name="metadata",
+        ),
         "records": entries,
     }
     manifest_path.write_text(
@@ -610,7 +657,7 @@ def load_reference_dataset(
     records = document.get("records")
     if not isinstance(records, list) or not records:
         raise ValueError("reference manifest records must be a nonempty list")
-    root = path.parent
+    root = path.parent.resolve()
     seen_ids: set[str] = set()
     seen_arrays: set[str] = set()
     frames: list[ReferenceFrame] = []
@@ -625,10 +672,12 @@ def load_reference_dataset(
             raise ValueError(f"duplicate frame_id: {frame_id}")
         seen_ids.add(frame_id)
         array_name = _text(record.get("arrays"), name="arrays")
-        if array_name in seen_arrays:
+        array_path = _safe_array_path(root, array_name)
+        array_key = array_path.as_posix()
+        if array_key in seen_arrays:
             raise ValueError(f"duplicate arrays entry: {array_name}")
-        seen_arrays.add(array_name)
-        arrays = _load_npz(_safe_array_path(root, array_name))
+        seen_arrays.add(array_key)
+        arrays = _load_npz(array_path)
         has_forces = "forces" in arrays
         positions_unit, energy_unit, force_unit, convention = _manifest_units(
             record, has_forces
@@ -658,6 +707,9 @@ def load_reference_dataset(
             ),
             position_unit=positions_unit,
             electronic_temperature=record.get("electronic_temperature"),
+            electronic_temperature_unit=_temperature_unit(
+                record.get("electronic_temperature_unit")
+            ),
             energy=None if energy is None else energy,
             energy_unit=energy_unit,
             forces=arrays.get("forces"),

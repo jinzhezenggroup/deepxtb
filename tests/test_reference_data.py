@@ -9,6 +9,7 @@ import pytest
 from deepxtb import (
     BOHR_PER_ANGSTROM,
     HARTREE_PER_EV,
+    ReferenceDataset,
     ReferenceFrame,
     load_reference_dataset,
     save_reference_dataset,
@@ -81,8 +82,11 @@ def test_labeled_and_unlabeled_round_trip_preserves_provenance(tmp_path: Path) -
     ]
     np.testing.assert_allclose(loaded[0].positions, labeled.positions)
     np.testing.assert_allclose(loaded[0].energy, labeled.energy)
-    np.testing.assert_allclose(loaded[0].forces, labeled.forces)
+    expected_forces = -gradient * HARTREE_PER_EV / BOHR_PER_ANGSTROM
+    np.testing.assert_allclose(labeled.forces, expected_forces)
+    np.testing.assert_allclose(loaded[0].forces, expected_forces)
     assert loaded[0].source_units["force_convention"] == "gradient"
+    assert loaded[0].electronic_temperature_unit == "kelvin"
     assert loaded[0].metadata == {"record": "kept"}
     assert loaded[1].energy is None
     assert loaded[1].forces is None
@@ -139,6 +143,7 @@ def test_equivalent_units_normalize_to_same_canonical_arrays() -> None:
             "force_convention",
         ),
         ({"positions": np.zeros((2, 3))}, "positions"),
+        ({"electronic_temperature_unit": "celsius"}, "electronic_temperature_unit"),
     ],
 )
 def test_source_validation_rejects_ambiguous_or_malformed_inputs(
@@ -217,6 +222,7 @@ def test_manifest_rejects_duplicate_ids_and_legacy_npz(tmp_path: Path) -> None:
                 "units": {"positions": "bohr", "energy": "hartree"},
                 "energy_kind": "total",
                 "electronic_temperature": 0.0,
+                "electronic_temperature_unit": "kelvin",
             }
         ],
     }
@@ -245,3 +251,59 @@ def test_canonical_units_match_declared_conversion_constants() -> None:
     )
     np.testing.assert_allclose(frame.positions[1, 1], 0.95 * BOHR_PER_ANGSTROM)
     assert frame.energy == pytest.approx(-1.0)
+
+
+def test_manifest_requires_electronic_temperature_unit(tmp_path: Path) -> None:
+    manifest = save_reference_dataset([make_frame()], tmp_path)
+    document = json.loads(Path(manifest).read_text())
+    del document["records"][0]["electronic_temperature_unit"]
+    Path(manifest).write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="electronic_temperature_unit"):
+        load_reference_dataset(manifest)
+
+
+def test_dataset_constructor_and_round_trip_preserve_contract(tmp_path: Path) -> None:
+    first = make_frame()
+    second = make_frame(frame_id="water-001")
+    dataset = ReferenceDataset(
+        (first, second),
+        metadata={"source_release": "fixture"},
+    )
+    manifest = save_reference_dataset(dataset, tmp_path / "roundtrip")
+    loaded = load_reference_dataset(manifest)
+    assert loaded.metadata == {"source_release": "fixture"}
+    assert [frame.frame_id for frame in loaded] == ["water-000", "water-001"]
+    with pytest.raises(ValueError, match="frame IDs must be unique"):
+        ReferenceDataset((first, first))
+
+
+def test_manifest_rejects_path_escape_and_aliases(tmp_path: Path) -> None:
+    escape_dir = tmp_path / "escape"
+    manifest = save_reference_dataset([make_frame()], escape_dir)
+    outside = tmp_path / "outside.npz"
+    np.savez(
+        outside,
+        atomic_numbers=np.array([1]),
+        positions=np.zeros((1, 3)),
+    )
+    link = escape_dir / "outside-link.npz"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable on this filesystem")
+    document = json.loads(Path(manifest).read_text())
+    document["records"][0]["arrays"] = link.name
+    Path(manifest).write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="inside the manifest directory"):
+        load_reference_dataset(manifest)
+
+    alias_dir = tmp_path / "aliases"
+    alias_manifest = save_reference_dataset(
+        [make_frame(), make_frame(frame_id="water-001")],
+        alias_dir,
+    )
+    alias_document = json.loads(Path(alias_manifest).read_text())
+    alias_document["records"][1]["arrays"] = "./frame-000000.npz"
+    Path(alias_manifest).write_text(json.dumps(alias_document))
+    with pytest.raises(ValueError, match="duplicate arrays entry"):
+        load_reference_dataset(alias_manifest)

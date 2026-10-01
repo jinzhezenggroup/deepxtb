@@ -346,7 +346,8 @@ from the legacy feature/delta training-frame format.
 
 Loaded arrays are normalized to bohr, Hartree, and Hartree/bohr. Source
 metadata must state the method, source/version, units, energy kind, and
-electronic temperature; charge and multiplicity are explicit integer inputs.
+electronic temperature value and unit; the supported unit is kelvin. Charge and
+multiplicity are explicit integer inputs.
 
     from deepxtb import ReferenceFrame, load_reference_dataset, save_reference_dataset
 
@@ -364,6 +365,7 @@ electronic temperature; charge and multiplicity are explicit integer inputs.
         energy=-75.0,
         energy_unit="eV",
         electronic_temperature=0.0,
+        electronic_temperature_unit="kelvin",
     )
     manifest = save_reference_dataset([frame], "dataset")
     loaded = load_reference_dataset(manifest, require_energy=True)
