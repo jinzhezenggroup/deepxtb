@@ -15,8 +15,7 @@ import ctypes
 import os
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 import torch
@@ -24,6 +23,17 @@ import torch
 from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
+from .native_abi import (
+    NATIVE_ABI_VERSION,
+    _Batch,
+    _BatchResult,
+    _Buffer,
+    _ComputeOptions,
+    _ConstBuffer,
+    _ContextOptions,
+    _DeviceModel,
+)
+from .native_config import load_native_library
 from .state import ChargeSpinCondition
 
 _STATUS_SUCCESS = 0
@@ -40,7 +50,7 @@ _PHASE_POTENTIAL = 0
 _PHASE_ENERGY = 1
 _PHASE_FORCE = 2
 _MEMORY_HOST = 0
-_API_VERSION = 1
+_API_VERSION = NATIVE_ABI_VERSION
 
 
 @dataclass(frozen=True)
@@ -85,123 +95,6 @@ class DifferentiableSCCBatchResult:
     # function. They remain ragged rather than being padded into native AO
     # storage, matching the force-mask contract.
     states: tuple[torch.Tensor, ...] | None = None
-
-
-class _ContextOptions(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("backend", ctypes.c_int32),
-        ("device_id", ctypes.c_int32),
-        ("cpu_threads", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("stream", ctypes.c_void_p),
-    ]
-
-
-class _ConstBuffer(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class _Buffer(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class _Batch(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("batch_size", ctypes.c_int64),
-        ("total_atoms", ctypes.c_int64),
-        ("total_point_charges", ctypes.c_int64),
-        ("total_charge_response_elements", ctypes.c_int64),
-        ("atom_offsets", _ConstBuffer),
-        ("atomic_numbers", _ConstBuffer),
-        ("positions", _ConstBuffer),
-        ("molecular_charges", _ConstBuffer),
-        ("unpaired_electrons", _ConstBuffer),
-        ("point_charge_offsets", _ConstBuffer),
-        ("point_charge_positions", _ConstBuffer),
-        ("point_charge_values", _ConstBuffer),
-        ("point_charge_gammas", _ConstBuffer),
-        ("atomic_potential_shifts", _ConstBuffer),
-        ("charge_response_offsets", _ConstBuffer),
-        ("charge_response_matrix", _ConstBuffer),
-        ("spin_channels", _ConstBuffer),
-        ("total_interactions", ctypes.c_int64),
-        ("interaction_descriptors", _ConstBuffer),
-        ("interaction_payload", _ConstBuffer),
-        ("cell_matrices", _ConstBuffer),
-        ("periodic_axes", _ConstBuffer),
-    ]
-
-
-class _ComputeOptions(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("model", ctypes.c_int32),
-        ("flags", ctypes.c_uint32),
-        ("max_scc_iterations", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("charge_tolerance", ctypes.c_double),
-        ("energy_tolerance", ctypes.c_double),
-        ("electronic_temperature", ctypes.c_double),
-        ("scc_start_mode", ctypes.c_int32),
-        ("reserved_v2", ctypes.c_uint32),
-        ("scc_mixer", ctypes.c_int32),
-        ("scc_mixer_history", ctypes.c_int32),
-        ("scc_mixer_damping", ctypes.c_double),
-        ("determinism", ctypes.c_int32),
-        ("reserved_v3", ctypes.c_uint32),
-    ]
-
-
-class _BatchResult(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-        ("energies", _Buffer),
-        ("forces", _Buffer),
-        ("atomic_charges", _Buffer),
-        ("point_charge_forces", _Buffer),
-        ("scc_iterations", _Buffer),
-        ("scc_converged", _Buffer),
-        ("per_system_status", _Buffer),
-        ("dipole_moments", _Buffer),
-        ("quadrupole_moments", _Buffer),
-        ("wiberg_orders", _Buffer),
-        ("spin_populations", _Buffer),
-    ]
-
-
-class _DeviceModel(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("geometry_dim", ctypes.c_int64),
-        ("electronic_dim", ctypes.c_int64),
-        ("hidden_dim", ctypes.c_int64),
-        ("max_atomic_number", ctypes.c_int64),
-        ("projection_width", ctypes.c_int64),
-        ("radial_count", ctypes.c_int64),
-        ("output_scale", ctypes.c_double),
-        ("parameters", _ConstBuffer),
-        ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-    ]
 
 
 _DEVICE_PARAMETER_NAMES = (
@@ -352,8 +245,10 @@ class NativeSCCBridge(SCCBridge):
     """Synchronous Python evaluator attached to the isolated xTBloom hook.
 
     Parameters are deliberately explicit because this bridge is a research
-    adapter, not a wheel-level xTBloom integration. ``library_path`` should
-    point to a shared build of ``xtbloom-deepxtb`` configured with CPU BLAS.
+    adapter, not a wheel-level xTBloom integration. ``library_path`` may point
+    to a shared build of ``xtbloom-deepxtb``; when omitted, the canonical
+    ``DEEPXTB_XTBLOOM_LIBRARY`` or ``DEEPXTB_XTBLOOM_CUDA_LIBRARY`` variable is
+    selected from ``native_backend``.
     The native SCC callback itself is CPU-only, but the PyTorch correction
     model may live on CUDA; callback staging then moves the small native AO
     tensors to the selected CUDA device and copies potentials back to host.
@@ -480,7 +375,12 @@ class NativeSCCBridge(SCCBridge):
         # enables graph retention for energy-phase callbacks so the converged
         # correction can be spliced back onto the native scalar result.
         self._retain_energy_graph = False
-        self._library = self._load_library(library_path)
+        library_kind = "cpu" if native_backend == "cpu" else "cuda"
+        self._library = self._load_library(
+            library_path,
+            kind=library_kind,
+            require_device_symbols=native_backend == "cuda-device",
+        )
         self._configure_library()
         self._callback = _CallbackType(self._callback_entry)
         self._context = self._create_context()
@@ -495,30 +395,18 @@ class NativeSCCBridge(SCCBridge):
             self._check_status(status, "installing DeepXTB callback")
 
     @staticmethod
-    def _load_library(path: str | os.PathLike[str] | None) -> ctypes.CDLL:
-        """Load the private shared library without importing the public package."""
+    def _load_library(
+        path: str | os.PathLike[str] | None,
+        *,
+        kind: Literal["cpu", "cuda"] = "cpu",
+        require_device_symbols: bool = False,
+    ) -> ctypes.CDLL:
+        """Load the explicitly selected private shared library."""
 
-        candidates: list[Path] = []
-        if path is not None:
-            candidates.append(Path(path))
-        for value in (
-            os.environ.get("DEEPXTB_XTBLOOM_LIBRARY"),
-            os.environ.get("XTBLOOM_LIBRARY"),
-        ):
-            if value:
-                candidates.append(Path(value))
-        for candidate in candidates:
-            if candidate.is_file():
-                try:
-                    return ctypes.CDLL(str(candidate.resolve()))
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"could not load xTBloom library {candidate}: {exc}"
-                    ) from exc
-        rendered = ", ".join(str(candidate) for candidate in candidates)
-        raise FileNotFoundError(
-            "no shared xtbloom-deepxtb library found; set DEEPXTB_XTBLOOM_LIBRARY "
-            f"(checked: {rendered})"
+        return load_native_library(
+            path,
+            kind=kind,
+            require_device_symbols=require_device_symbols,
         )
 
     def _configure_library(self) -> None:
@@ -564,21 +452,22 @@ class NativeSCCBridge(SCCBridge):
             ctypes.c_void_p,
         ]
         library.xtbloom_context_set_external_energy_callback.restype = ctypes.c_int32
-        library.xtbloom_context_set_external_energy_device_model.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_DeviceModel),
-        ]
-        library.xtbloom_context_set_external_energy_device_model.restype = (
-            ctypes.c_int32
-        )
-        library.xtbloom_context_copy_external_energy_device_gradients.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_double),
-            ctypes.c_int64,
-        ]
-        library.xtbloom_context_copy_external_energy_device_gradients.restype = (
-            ctypes.c_int32
-        )
+        if self.native_backend == "cuda-device":
+            library.xtbloom_context_set_external_energy_device_model.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_DeviceModel),
+            ]
+            library.xtbloom_context_set_external_energy_device_model.restype = (
+                ctypes.c_int32
+            )
+            library.xtbloom_context_copy_external_energy_device_gradients.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int64,
+            ]
+            library.xtbloom_context_copy_external_energy_device_gradients.restype = (
+                ctypes.c_int32
+            )
 
     def _install_device_model(self, *, training: bool | None = None) -> None:
         """Flatten and upload the checkpoint, optionally enabling gradients."""
