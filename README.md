@@ -232,8 +232,9 @@ export DEEPXTB_DEEPMD_DATA_ROOT=/path/to/deepmd-kit/examples/nopbc/data
 ```
 
 Run the dependency doctor before a native calculation. It reports the loaded
-library path, SHA-256 identity, required CPU symbols, optional CUDA symbols and
-an actionable failure reason without starting SCC:
+library path, SHA-256 identity, required CPU symbols, optional CUDA symbols,
+CPU initializer ABI checks (struct_size and api_version), and an actionable
+failure reason without starting SCC:
 
 ```bash
 python -m deepxtb.native_doctor --kind cpu --json

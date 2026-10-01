@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
+from .native_abi import NATIVE_ABI_VERSION, _CPU_ABI_SPECS
+
 NativeLibraryKind = Literal["cpu", "cuda"]
 
 _ENVIRONMENT_NAMES: dict[NativeLibraryKind, str] = {
@@ -57,6 +59,58 @@ class NativeLibrarySelection:
 
 
 @dataclass(frozen=True)
+class NativeABICheck:
+    """Result of one non-SCC native ABI initialization probe."""
+
+    name: str
+    init_symbol: str
+    expected_size: int
+    expected_api_version: int
+    actual_size: int | None
+    actual_api_version: int | None
+    status: int | None
+    error: str | None = None
+
+    @property
+    def valid(self) -> bool:
+        """Whether the native initializer returned the expected ABI fields."""
+
+        return (
+            self.error is None
+            and self.status == 0
+            and self.actual_size == self.expected_size
+            and self.actual_api_version == self.expected_api_version
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return JSON-serializable ABI diagnostics."""
+
+        return {
+            "actual_api_version": self.actual_api_version,
+            "actual_size": self.actual_size,
+            "error": self.error,
+            "expected_api_version": self.expected_api_version,
+            "expected_size": self.expected_size,
+            "init_symbol": self.init_symbol,
+            "name": self.name,
+            "status": self.status,
+            "valid": self.valid,
+        }
+
+    def describe(self) -> str:
+        """Return an actionable mismatch description."""
+
+        if self.error:
+            return f"{self.name}: {self.error}"
+        return (
+            f"{self.name}: expected size={self.expected_size}, "
+            f"api_version={self.expected_api_version}; got "
+            f"size={self.actual_size}, api_version={self.actual_api_version}, "
+            f"status={self.status}"
+        )
+
+
+@dataclass(frozen=True)
 class NativeLibraryReport:
     """Non-executing dependency preflight result for a native library."""
 
@@ -69,18 +123,26 @@ class NativeLibraryReport:
     missing_symbols: tuple[str, ...]
     optional_cuda_symbols: tuple[str, ...]
     missing_optional_cuda_symbols: tuple[str, ...]
+    abi_checks: tuple["NativeABICheck", ...] = ()
+    abi_mismatches: tuple[str, ...] = ()
     load_error: str | None = None
 
     @property
     def usable(self) -> bool:
         """Whether the requested bridge symbols can be loaded."""
 
-        return self.load_error is None and not self.missing_symbols
+        return (
+            self.load_error is None
+            and not self.missing_symbols
+            and not self.abi_mismatches
+        )
 
     def as_dict(self) -> dict[str, Any]:
         """Return JSON-serializable diagnostics."""
 
         return {
+            "abi_checks": [check.as_dict() for check in self.abi_checks],
+            "abi_mismatches": list(self.abi_mismatches),
             "backend": self.kind,
             "header_path": None if self.header_path is None else str(self.header_path),
             "header_sha256": self.header_sha256,
@@ -105,6 +167,14 @@ class NativeLibraryReport:
         if self.missing_symbols:
             details.append(
                 "missing required symbols: " + ", ".join(self.missing_symbols)
+            )
+        if self.abi_mismatches:
+            details.append(
+                "ABI mismatches: "
+                + "; ".join(
+                    check.describe() for check in self.abi_checks
+                    if check.name in self.abi_mismatches
+                )
             )
         return f"xTBloom {self.kind} native library preflight failed" + (
             ": " + "; ".join(details) if details else ""
@@ -191,6 +261,44 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _probe_cpu_abi(library: Any) -> tuple[NativeABICheck, ...]:
+    """Probe CPU struct initializers without creating a context or running SCC."""
+
+    checks: list[NativeABICheck] = []
+    for name, init_symbol, struct_type in _CPU_ABI_SPECS:
+        expected_size = ctypes.sizeof(struct_type)
+        actual_size: int | None = None
+        actual_api_version: int | None = None
+        status: int | None = None
+        error: str | None = None
+        try:
+            initializer = getattr(library, init_symbol)
+            initializer.argtypes = [
+                ctypes.POINTER(struct_type),
+                ctypes.c_size_t,
+            ]
+            initializer.restype = ctypes.c_int32
+            value = struct_type()
+            status = int(initializer(ctypes.byref(value), expected_size))
+            actual_size = int(value.struct_size)
+            actual_api_version = int(value.api_version)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        checks.append(
+            NativeABICheck(
+                name=name,
+                init_symbol=init_symbol,
+                expected_size=expected_size,
+                expected_api_version=NATIVE_ABI_VERSION,
+                actual_size=actual_size,
+                actual_api_version=actual_api_version,
+                status=status,
+                error=error,
+            )
+        )
+    return tuple(checks)
+
+
 def inspect_native_library(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -202,7 +310,8 @@ def inspect_native_library(
     """Load a library and report the symbols required by the requested mode.
 
     The preflight does not create an xTBloom context or run a calculation. It
-    only loads the shared object, checks exported symbol names, and records
+    loads the shared object, checks exported symbol names, invokes only the
+    CPU struct initializers to verify struct_size/api_version, and records
     hashes for reproducibility. CUDA device symbols are optional unless the
     caller explicitly requests the device evaluator.
     """
@@ -260,6 +369,8 @@ def inspect_native_library(
     missing_optional = tuple(
         name for name in optional if not hasattr(library, name)
     )
+    abi_checks = () if missing else _probe_cpu_abi(library)
+    abi_mismatches = tuple(check.name for check in abi_checks if not check.valid)
     errors = [header_error] if header_error else []
     return NativeLibraryReport(
         path=selection.path,
@@ -271,6 +382,8 @@ def inspect_native_library(
         missing_symbols=missing,
         optional_cuda_symbols=optional,
         missing_optional_cuda_symbols=missing_optional,
+        abi_checks=abi_checks,
+        abi_mismatches=abi_mismatches,
         load_error="; ".join(errors) if errors else None,
     )
 
@@ -302,6 +415,8 @@ def load_native_library(
 
 
 __all__ = [
+    "NATIVE_ABI_VERSION",
+    "NativeABICheck",
     "NativeLibraryError",
     "NativeLibraryKind",
     "NativeLibrarySelection",

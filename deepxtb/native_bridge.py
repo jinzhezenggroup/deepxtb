@@ -23,6 +23,16 @@ import torch
 from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
+from .native_abi import (
+    NATIVE_ABI_VERSION,
+    _Batch,
+    _BatchResult,
+    _Buffer,
+    _ComputeOptions,
+    _ConstBuffer,
+    _ContextOptions,
+    _DeviceModel,
+)
 from .native_config import load_native_library
 from .state import ChargeSpinCondition
 
@@ -40,7 +50,7 @@ _PHASE_POTENTIAL = 0
 _PHASE_ENERGY = 1
 _PHASE_FORCE = 2
 _MEMORY_HOST = 0
-_API_VERSION = 1
+_API_VERSION = NATIVE_ABI_VERSION
 
 
 @dataclass(frozen=True)
@@ -85,123 +95,6 @@ class DifferentiableSCCBatchResult:
     # function. They remain ragged rather than being padded into native AO
     # storage, matching the force-mask contract.
     states: tuple[torch.Tensor, ...] | None = None
-
-
-class _ContextOptions(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("backend", ctypes.c_int32),
-        ("device_id", ctypes.c_int32),
-        ("cpu_threads", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("stream", ctypes.c_void_p),
-    ]
-
-
-class _ConstBuffer(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class _Buffer(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class _Batch(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("batch_size", ctypes.c_int64),
-        ("total_atoms", ctypes.c_int64),
-        ("total_point_charges", ctypes.c_int64),
-        ("total_charge_response_elements", ctypes.c_int64),
-        ("atom_offsets", _ConstBuffer),
-        ("atomic_numbers", _ConstBuffer),
-        ("positions", _ConstBuffer),
-        ("molecular_charges", _ConstBuffer),
-        ("unpaired_electrons", _ConstBuffer),
-        ("point_charge_offsets", _ConstBuffer),
-        ("point_charge_positions", _ConstBuffer),
-        ("point_charge_values", _ConstBuffer),
-        ("point_charge_gammas", _ConstBuffer),
-        ("atomic_potential_shifts", _ConstBuffer),
-        ("charge_response_offsets", _ConstBuffer),
-        ("charge_response_matrix", _ConstBuffer),
-        ("spin_channels", _ConstBuffer),
-        ("total_interactions", ctypes.c_int64),
-        ("interaction_descriptors", _ConstBuffer),
-        ("interaction_payload", _ConstBuffer),
-        ("cell_matrices", _ConstBuffer),
-        ("periodic_axes", _ConstBuffer),
-    ]
-
-
-class _ComputeOptions(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("model", ctypes.c_int32),
-        ("flags", ctypes.c_uint32),
-        ("max_scc_iterations", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("charge_tolerance", ctypes.c_double),
-        ("energy_tolerance", ctypes.c_double),
-        ("electronic_temperature", ctypes.c_double),
-        ("scc_start_mode", ctypes.c_int32),
-        ("reserved_v2", ctypes.c_uint32),
-        ("scc_mixer", ctypes.c_int32),
-        ("scc_mixer_history", ctypes.c_int32),
-        ("scc_mixer_damping", ctypes.c_double),
-        ("determinism", ctypes.c_int32),
-        ("reserved_v3", ctypes.c_uint32),
-    ]
-
-
-class _BatchResult(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-        ("energies", _Buffer),
-        ("forces", _Buffer),
-        ("atomic_charges", _Buffer),
-        ("point_charge_forces", _Buffer),
-        ("scc_iterations", _Buffer),
-        ("scc_converged", _Buffer),
-        ("per_system_status", _Buffer),
-        ("dipole_moments", _Buffer),
-        ("quadrupole_moments", _Buffer),
-        ("wiberg_orders", _Buffer),
-        ("spin_populations", _Buffer),
-    ]
-
-
-class _DeviceModel(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("geometry_dim", ctypes.c_int64),
-        ("electronic_dim", ctypes.c_int64),
-        ("hidden_dim", ctypes.c_int64),
-        ("max_atomic_number", ctypes.c_int64),
-        ("projection_width", ctypes.c_int64),
-        ("radial_count", ctypes.c_int64),
-        ("output_scale", ctypes.c_double),
-        ("parameters", _ConstBuffer),
-        ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-    ]
 
 
 _DEVICE_PARAMETER_NAMES = (

@@ -65,6 +65,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "header_path",
             "header_sha256",
             "required_symbols",
+            "abi_checks",
+            "abi_mismatches",
             "load_error",
             "missing_symbols",
             "optional_cuda_symbols",

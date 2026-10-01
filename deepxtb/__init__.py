@@ -28,6 +28,8 @@ from .native_bridge import (
     NativeSCCBridge,
 )
 from .native_config import (
+    NATIVE_ABI_VERSION,
+    NativeABICheck,
     NativeLibraryError,
     NativeLibraryReport,
     NativeLibrarySelection,
@@ -66,6 +68,8 @@ __all__ = [
     "DeepXTBResult",
     "FeatureSet",
     "ImplicitAdjointResult",
+    "NATIVE_ABI_VERSION",
+    "NativeABICheck",
     "NativeLibraryError",
     "NativeLibraryReport",
     "NativeLibrarySelection",

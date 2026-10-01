@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 from pathlib import Path
 
@@ -14,7 +15,11 @@ from deepxtb import (
     resolve_native_library,
     select_native_library,
 )
-from deepxtb.native_config import CORE_NATIVE_SYMBOLS, CUDA_DEVICE_SYMBOLS
+from deepxtb.native_config import (
+    CORE_NATIVE_SYMBOLS,
+    CUDA_DEVICE_SYMBOLS,
+    NATIVE_ABI_VERSION,
+)
 from deepxtb.native_doctor import main as native_doctor_main
 
 
@@ -76,10 +81,48 @@ def test_missing_explicit_path_reports_the_resolved_path(tmp_path: Path) -> None
         resolve_native_library(missing, environ={})
 
 
+class _FakeInitializer:
+    def __init__(
+        self, expected_size: int, *, size_delta: int = 0, api_version: int
+    ) -> None:
+        self.expected_size = expected_size
+        self.size_delta = size_delta
+        self.api_version = api_version
+
+    def __call__(self, pointer: object, _size: int) -> int:
+        header = ctypes.cast(
+            pointer, ctypes.POINTER(ctypes.c_uint32 * 2)
+        ).contents
+        header[0] = self.expected_size + self.size_delta
+        header[1] = self.api_version
+        return 0
+
+
 class _FakeLibrary:
-    def __init__(self, symbols: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        symbols: tuple[str, ...],
+        *,
+        size_delta: int = 0,
+        api_version: int = NATIVE_ABI_VERSION,
+    ) -> None:
+        abi_initializers = {
+            init_symbol: ctypes.sizeof(struct_type)
+            for _, init_symbol, struct_type in native_config._CPU_ABI_SPECS
+        }
         for symbol in symbols:
-            setattr(self, symbol, object())
+            if symbol in abi_initializers:
+                setattr(
+                    self,
+                    symbol,
+                    _FakeInitializer(
+                        abi_initializers[symbol],
+                        size_delta=size_delta,
+                        api_version=api_version,
+                    ),
+                )
+            else:
+                setattr(self, symbol, object())
 
 
 def test_cpu_preflight_accepts_core_and_reports_cuda_as_optional(
@@ -94,6 +137,8 @@ def test_cpu_preflight_accepts_core_and_reports_cuda_as_optional(
 
     assert report.usable
     assert report.missing_symbols == ()
+    assert report.abi_mismatches == ()
+    assert all(check.valid for check in report.abi_checks)
     assert report.missing_optional_cuda_symbols == CUDA_DEVICE_SYMBOLS
     assert report.library_sha256 is not None
     assert load_native_library(library_path) is fake
@@ -115,6 +160,28 @@ def test_preflight_reports_missing_required_symbol(
     assert not report.usable
     assert report.missing_symbols == (missing,)
     with pytest.raises(NativeLibraryError, match=missing):
+        load_native_library(library_path)
+
+
+def test_preflight_rejects_abi_size_and_version_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library_path = tmp_path / "libxtbloom.so"
+    library_path.touch()
+    fake = _FakeLibrary(
+        CORE_NATIVE_SYMBOLS,
+        size_delta=8,
+        api_version=NATIVE_ABI_VERSION + 1,
+    )
+    monkeypatch.setattr(native_config.ctypes, "CDLL", lambda _: fake)
+
+    report = inspect_native_library(library_path)
+
+    assert not report.usable
+    assert report.abi_mismatches == tuple(
+        name for name, _, _ in native_config._CPU_ABI_SPECS
+    )
+    with pytest.raises(NativeLibraryError, match="ABI mismatches"):
         load_native_library(library_path)
 
 
@@ -150,3 +217,5 @@ def test_doctor_emits_machine_readable_report(
     assert payload["usable"] is True
     assert payload["library_path"] == str(library_path.resolve())
     assert payload["missing_symbols"] == []
+    assert payload["abi_mismatches"] == []
+    assert all(check["valid"] for check in payload["abi_checks"])
