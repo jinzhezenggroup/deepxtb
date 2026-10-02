@@ -349,8 +349,9 @@ metadata must state the method, source/version, units, energy kind, and
 electronic temperature value and unit; the supported unit is kelvin. Charge and
 multiplicity are explicit integer inputs, and the manifest schema version must
 be an exact integer. Validated atomic-number, coordinate, and force arrays are
-defensive copies exposed read-only; coordinate and force arrays must be finite
-real values, so complex inputs are rejected instead of silently truncated.
+defensive copies exposed read-only; coordinate and force arrays must use finite
+real numeric dtypes, so booleans, text, object arrays, and complex inputs are
+rejected instead of silently coerced or truncated.
 
     from deepxtb import ReferenceFrame, load_reference_dataset, save_reference_dataset
 
@@ -377,6 +378,7 @@ Force labels can be supplied in eV/angstrom or Hartree/bohr. If a source
 stores gradients, set force_convention="gradient" so the reader applies the
 force sign conversion. Unlabeled prediction frames keep energy and forces
 absent; requested training labels are checked explicitly. The strict reader
-rejects correction/delta labels and legacy feature NPZ files. Metadata is
-validated before any per-frame NPZ file is written, so an invalid manifest
-metadata object cannot leave a partial dataset behind.
+rejects correction/delta labels and legacy feature NPZ files. Top-level
+metadata, per-frame metadata, and per-frame source-unit mappings are validated
+before any NPZ file is written, so an invalid manifest cannot leave a partial
+dataset behind.

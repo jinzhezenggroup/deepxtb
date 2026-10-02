@@ -144,14 +144,24 @@ def _atomic_numbers(value: object) -> np.ndarray:
     return numbers
 
 
-def _positions(value: object, natom: int) -> np.ndarray:
-    raw = np.asarray(value)
-    if np.issubdtype(raw.dtype, np.complexfloating):
-        raise ValueError("positions must be real numeric values")
+def _real_array(value: object, *, name: str) -> np.ndarray:
     try:
-        array = np.array(raw, dtype=np.float64, copy=True, order="C")
+        raw = np.asarray(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("positions must be real numeric values") from exc
+        raise ValueError(f"{name} must be real numeric values") from exc
+    if (
+        not np.issubdtype(raw.dtype, np.number)
+        or np.issubdtype(raw.dtype, np.complexfloating)
+    ):
+        raise ValueError(f"{name} must be real numeric values")
+    try:
+        return np.array(raw, dtype=np.float64, copy=True, order="C")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be real numeric values") from exc
+
+
+def _positions(value: object, natom: int) -> np.ndarray:
+    array = _real_array(value, name="positions")
     if array.shape != (natom, 3):
         raise ValueError(f"positions must have shape ({natom}, 3)")
     if not np.isfinite(array).all():
@@ -203,34 +213,13 @@ def _energy(value: object | None) -> float | None:
 def _forces(value: object | None, natom: int) -> np.ndarray | None:
     if value is None:
         return None
-    raw = np.asarray(value)
-    if np.issubdtype(raw.dtype, np.complexfloating):
-        raise ValueError("forces must be real numeric values")
-    try:
-        array = np.array(raw, dtype=np.float64, copy=True, order="C")
-    except (TypeError, ValueError) as exc:
-        raise ValueError("forces must be real numeric values") from exc
+    array = _real_array(value, name="forces")
     if array.shape != (natom, 3):
         raise ValueError(f"forces must have shape ({natom}, 3)")
     if not np.isfinite(array).all():
         raise ValueError("forces must be finite")
     array.setflags(write=False)
     return array
-
-
-def _check_state(numbers: np.ndarray, charge: int, multiplicity: int) -> None:
-    validate_electronic_state(
-        numbers, charge=charge, multiplicity=multiplicity
-    )
-    electrons = int(numbers.sum()) - charge
-    uhf = multiplicity - 1
-    alpha = electrons + uhf
-    beta = electrons - uhf
-    if alpha < 0 or beta < 0 or alpha % 2 or beta % 2:
-        raise ValueError(
-            "charge and multiplicity must produce nonnegative integer "
-            "alpha/beta electron counts"
-        )
 
 
 def _convert_positions(values: np.ndarray, unit: str) -> np.ndarray:
@@ -304,7 +293,9 @@ class ReferenceFrame:
         multiplicity = _exact_int(
             self.multiplicity, name="multiplicity", positive=True
         )
-        _check_state(numbers, charge, multiplicity)
+        validate_electronic_state(
+            numbers, charge=charge, multiplicity=multiplicity
+        )
         energy = _energy(self.energy)
         forces = _forces(self.forces, numbers.size)
         method = _text(self.method, name="method")
@@ -390,7 +381,9 @@ class ReferenceFrame:
         multiplicity_value = _exact_int(
             multiplicity, name="multiplicity", positive=True
         )
-        _check_state(numbers, charge_value, multiplicity_value)
+        validate_electronic_state(
+            numbers, charge=charge_value, multiplicity=multiplicity_value
+        )
         energy_value = _energy(energy)
         force_values = _forces(forces, numbers.size)
         canonical_forces = _convert_forces(
@@ -596,6 +589,22 @@ def save_reference_dataset(
         inherited_metadata if metadata is None else metadata,
         name="metadata",
     )
+    validated_frame_mappings: list[
+        tuple[dict[str, Any], dict[str, Any]]
+    ] = []
+    for frame in frame_list:
+        validated_frame_mappings.append(
+            (
+                _json_mapping(
+                    frame.metadata,
+                    name=f"metadata for frame {frame.frame_id}",
+                ),
+                _json_mapping(
+                    frame.source_units,
+                    name=f"source_units for frame {frame.frame_id}",
+                ),
+            )
+        )
     target = Path(output)
     manifest_path = (
         target if target.suffix.lower() == ".json" else target / "manifest.json"
@@ -606,6 +615,7 @@ def save_reference_dataset(
         raise FileExistsError(f"refusing to overwrite manifest: {manifest_path}")
     entries: list[dict[str, Any]] = []
     for index, frame in enumerate(frame_list):
+        frame_metadata, frame_source_units = validated_frame_mappings[index]
         array_name = f"frame-{index:06d}.npz"
         array_path = directory / array_name
         if array_path.exists() and not overwrite:
@@ -642,8 +652,8 @@ def save_reference_dataset(
                 "energy_kind": frame.energy_kind,
                 "electronic_temperature": frame.electronic_temperature,
                 "electronic_temperature_unit": frame.electronic_temperature_unit,
-                "metadata": dict(frame.metadata),
-                "source_units": dict(frame.source_units),
+                "metadata": frame_metadata,
+                "source_units": frame_source_units,
             }
         )
     manifest = {

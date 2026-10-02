@@ -359,9 +359,12 @@ def test_reference_frame_owns_read_only_array_inputs() -> None:
     [
         ("positions", np.zeros((3, 3), dtype=np.complex128)),
         ("forces", np.zeros((3, 3), dtype=np.complex128)),
+        ("positions", np.zeros((3, 3), dtype=bool)),
+        ("forces", np.full((3, 3), "0.5")),
+        ("positions", np.zeros((3, 3), dtype=object)),
     ],
 )
-def test_reference_frame_rejects_complex_geometry_and_forces(
+def test_reference_frame_rejects_non_real_numeric_geometry_and_forces(
     field: str, value: np.ndarray
 ) -> None:
     kwargs: dict[str, object] = {
@@ -399,5 +402,20 @@ def test_save_validates_metadata_before_creating_frame_files(tmp_path: Path) -> 
             output,
             metadata={"invalid": float("nan")},
         )
+
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("field", ["metadata", "source_units"])
+def test_save_validates_mutated_frame_mappings_before_writes(
+    tmp_path: Path, field: str
+) -> None:
+    frame = make_frame()
+    mapping = getattr(frame, field)
+    mapping["invalid"] = float("nan")
+    output = tmp_path / field
+
+    with pytest.raises(ValueError, match="JSON-compatible"):
+        save_reference_dataset([frame], output)
 
     assert not output.exists()
