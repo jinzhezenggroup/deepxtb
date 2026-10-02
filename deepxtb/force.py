@@ -17,6 +17,7 @@ def compute_frozen_correction_force(
     grad_vx: torch.Tensor,
     *,
     create_graph: bool = False,
+    descriptor_id: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return correction energy and fixed-density coordinate force.
 
@@ -55,6 +56,7 @@ def compute_frozen_correction_force(
         descriptor,
         atom_types,
         condition,
+        descriptor_id=descriptor_id,
     )
     (d_energy_d_descriptor,) = torch.autograd.grad(
         energy,

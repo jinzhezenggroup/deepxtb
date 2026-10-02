@@ -97,8 +97,10 @@ model.save("deepxtb-sc-dpa4.pt")
 
 `.npz` frame 文件只允许数值数组并以 `allow_pickle=False` 读取；必需字段是
 `atomic_numbers`、`geometry_features`、`electronic_features`、`charge`、
-`multiplicity`、`energy`，可选字段是 `forces`、`geometry_jacobian` 和
-`electronic_jacobian`。
+`multiplicity`、`energy`，可选字段是 `forces`、`geometry_jacobian`、
+`electronic_jacobian` 和 `descriptor_id`。预计算电子特征应携带生成它们的
+descriptor identity；`smooth_trace` 模型对缺少 `descriptor_id` 或使用
+`spectrum` identity 的特征明确报错，即使两种表示的宽度相同。
 
 这里的 `energy`/`forces` 是相对于 xTBloom 的修正标签，不是高层级总能量和总力；
 几何或电子 Jacobian 仍需由数据生成阶段保存。没有 Jacobian 时可以做能量训练，

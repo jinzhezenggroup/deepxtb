@@ -48,16 +48,21 @@ class PDMDescriptorConfig:
             )
         if not isinstance(self.projection_id, str) or not self.projection_id:
             raise ValueError("projection_id must be a non-empty string")
+        canonical_descriptor_id = {
+            "spectrum": "pdm-spectrum-v1",
+            "smooth_trace": "pdm-smooth-trace-v1",
+        }[self.mode]
         descriptor_id = self.descriptor_id
         if descriptor_id is None:
-            descriptor_id = (
-                "pdm-spectrum-v1"
-                if self.mode == "spectrum"
-                else "pdm-smooth-trace-v1"
-            )
+            descriptor_id = canonical_descriptor_id
             object.__setattr__(self, "descriptor_id", descriptor_id)
         elif not isinstance(descriptor_id, str) or not descriptor_id:
             raise ValueError("descriptor_id must be a non-empty string")
+        elif descriptor_id != canonical_descriptor_id:
+            raise ValueError(
+                f"descriptor_id for mode {self.mode!r} must be "
+                f"{canonical_descriptor_id!r}; got {descriptor_id!r}"
+            )
         if not torch.isfinite(torch.tensor(float(self.scale))) or self.scale <= 0.0:
             raise ValueError("descriptor scale must be finite and positive")
         for name in ("charge_orders", "spin_orders"):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -8,8 +9,12 @@ from deepxtb import (
     DeepXTBDPA4Model,
     NativeSCCBridge,
     PDMDescriptorConfig,
+    TrainingFrame,
+    collate_training_frames,
+    load_training_frame,
     make_charge_spin_descriptor,
     radial_feature_dim,
+    save_training_frame,
 )
 
 
@@ -142,3 +147,186 @@ def test_smooth_trace_bridge_boundaries_fail_closed() -> None:
         NativeSCCBridge(model, native_backend="cuda-device")
     with pytest.raises(ValueError, match="projection_mode"):
         NativeSCCBridge(model, projection_mode="auto")
+
+
+def test_descriptor_id_is_canonical_for_each_builtin_mode() -> None:
+    with pytest.raises(ValueError, match="descriptor_id for mode"):
+        PDMDescriptorConfig(
+            mode="smooth_trace", descriptor_id="pdm-spectrum-v1"
+        )
+    with pytest.raises(ValueError, match="descriptor_id for mode"):
+        PDMDescriptorConfig(
+            mode="spectrum", descriptor_id="pdm-smooth-trace-v1"
+        )
+
+
+def test_smooth_trace_handles_zero_spin_degenerate_and_rank_deficient_inputs() -> None:
+    dtype = torch.float64
+    density = torch.diag(torch.tensor([0.4, 0.4, 0.2], dtype=dtype))[None]
+    zero_spin = torch.zeros_like(density)
+    overlap = torch.eye(3, dtype=dtype)[:, None, :]
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", charge_orders=(1, 2, 3), spin_orders=(1, 2)
+    )
+
+    repeated = make_charge_spin_descriptor(
+        density, [overlap], zero_spin, config=config
+    )
+    near_density = density.clone()
+    near_density[0, 1, 1] += 1.0e-12
+    near_repeated = make_charge_spin_descriptor(
+        near_density, [overlap], zero_spin, config=config
+    )
+    assert torch.isfinite(repeated.fused).all()
+    assert torch.isfinite(near_repeated.fused).all()
+    assert torch.allclose(repeated.spin, torch.zeros_like(repeated.spin))
+    assert torch.allclose(
+        repeated.charge, near_repeated.charge, atol=1.0e-11, rtol=1.0e-11
+    )
+
+    rank_deficient_overlap = torch.zeros((3, 1, 3), dtype=dtype)
+    rank_deficient_overlap[0, 0, 0] = 1.0
+    rank_deficient_overlap[0, 0, 1] = 1.0
+    rank_density = density.clone().requires_grad_(True)
+    rank_deficient = make_charge_spin_descriptor(
+        rank_density,
+        [rank_deficient_overlap],
+        zero_spin,
+        config=config,
+    )
+    rank_deficient.fused.sum().backward()
+    assert torch.isfinite(rank_deficient.fused).all()
+    assert rank_density.grad is not None
+    assert torch.isfinite(rank_density.grad).all()
+
+
+def test_model_potential_matches_symmetric_density_directional_derivative() -> None:
+    torch.manual_seed(31)
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", charge_orders=(1, 2), spin_orders=(1, 2)
+    )
+    model = DeepXTBDPA4Model(
+        geometry_dim=2,
+        electronic_dim=4,
+        hidden_dim=8,
+        descriptor_config=config,
+    ).double()
+    geometry = torch.randn(1, 2, 2, dtype=torch.float64)
+    atom_types = torch.tensor([[1, 6]])
+    density, spin, overlap = _descriptor_inputs()
+    charge_direction = torch.randn_like(density)
+    charge_direction = 0.5 * (
+        charge_direction + charge_direction.transpose(-1, -2)
+    )
+    spin_direction = torch.randn_like(spin)
+    spin_direction = 0.5 * (spin_direction + spin_direction.transpose(-1, -2))
+
+    result = model.correction_from_density(
+        geometry,
+        atom_types,
+        ChargeSpinCondition(),
+        density,
+        [overlap],
+        spin,
+        create_graph=True,
+    )
+    directional = (
+        result.potential_charge * charge_direction
+    ).sum() + (result.potential_spin * spin_direction).sum()
+    for step in (1.0e-4, 3.0e-5, 1.0e-5):
+        plus = model.correction_from_density(
+            geometry,
+            atom_types,
+            ChargeSpinCondition(),
+            density + step * charge_direction,
+            [overlap],
+            spin + step * spin_direction,
+        )
+        minus = model.correction_from_density(
+            geometry,
+            atom_types,
+            ChargeSpinCondition(),
+            density - step * charge_direction,
+            [overlap],
+            spin - step * spin_direction,
+        )
+        finite_difference = (plus.energy - minus.energy).squeeze() / (2.0 * step)
+        torch.testing.assert_close(
+            finite_difference,
+            directional,
+            atol=3.0e-7,
+            rtol=3.0e-5,
+        )
+
+    zero_spin_result = model.correction_from_density(
+        geometry,
+        atom_types,
+        ChargeSpinCondition(),
+        density,
+        [overlap],
+        torch.zeros_like(spin),
+        create_graph=True,
+    )
+    potential_loss = zero_spin_result.potential_charge.square().sum()
+    parameter_gradients = torch.autograd.grad(
+        potential_loss, tuple(model.parameters()), allow_unused=True
+    )
+    assert any(
+        gradient is not None and gradient.abs().sum() > 0
+        for gradient in parameter_gradients
+    )
+    assert all(
+        gradient is None or torch.isfinite(gradient).all()
+        for gradient in parameter_gradients
+    )
+
+
+def test_precomputed_features_carry_descriptor_identity(tmp_path) -> None:
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", charge_orders=(1, 2), spin_orders=(1, 2)
+    )
+    model = DeepXTBDPA4Model(
+        geometry_dim=2,
+        electronic_dim=4,
+        hidden_dim=4,
+        descriptor_config=config,
+    ).double()
+    geometry = torch.zeros((1, 1, 2), dtype=torch.float64)
+    electronic = torch.zeros((1, 1, 4), dtype=torch.float64)
+    atom_types = torch.tensor([[1]])
+    condition = ChargeSpinCondition()
+
+    with pytest.raises(ValueError, match="descriptor_id metadata"):
+        model.forward_from_features(
+            geometry, electronic, atom_types, condition
+        )
+    with pytest.raises(ValueError, match="does not match"):
+        model.forward_from_features(
+            geometry,
+            electronic,
+            atom_types,
+            condition,
+            descriptor_id="pdm-spectrum-v1",
+        )
+    tagged_energy = model.forward_from_features(
+        geometry,
+        electronic,
+        atom_types,
+        condition,
+        descriptor_id="pdm-smooth-trace-v1",
+    )
+    assert torch.isfinite(tagged_energy).all()
+
+    frame = TrainingFrame(
+        atomic_numbers=np.array([1, 1]),
+        geometry_features=np.zeros((2, 2)),
+        electronic_features=np.zeros((2, 4)),
+        condition=condition,
+        energy=0.0,
+        descriptor_id="pdm-smooth-trace-v1",
+    )
+    batch = collate_training_frames([frame])
+    assert batch.descriptor_id == "pdm-smooth-trace-v1"
+    path = tmp_path / "smooth-frame.npz"
+    save_training_frame(frame, path)
+    assert load_training_frame(path).descriptor_id == "pdm-smooth-trace-v1"

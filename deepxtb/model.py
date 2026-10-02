@@ -236,9 +236,27 @@ class DeepXTBDPA4Model(nn.Module):
         condition: ChargeSpinCondition | torch.Tensor,
         *,
         atom_mask: torch.Tensor | None = None,
+        descriptor_id: str | None = None,
         return_atomic: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Evaluate the per-atom correction from precomputed scalar features."""
+        """Evaluate the per-atom correction from precomputed scalar features.
+
+        descriptor_id identifies the representation used to create
+        electronic_features. Smooth-trace models require this metadata
+        because a same-width legacy spectrum tensor cannot be distinguished
+        from smooth-trace values by shape alone.
+        """
+        expected_descriptor_id = self.descriptor_config.descriptor_id
+        if descriptor_id is not None and descriptor_id != expected_descriptor_id:
+            raise ValueError(
+                "electronic feature descriptor_id does not match the model: "
+                f"expected {expected_descriptor_id!r}, got {descriptor_id!r}"
+            )
+        if self.descriptor_config.mode == "smooth_trace" and descriptor_id is None:
+            raise ValueError(
+                "smooth_trace models require descriptor_id metadata for "
+                "precomputed electronic_features"
+            )
 
         # Match caller tensors to the module's parameter device/dtype.  Using
         # ``Tensor.to`` (through ``as_tensor``) preserves autograd edges while
@@ -316,6 +334,7 @@ class DeepXTBDPA4Model(nn.Module):
         density_spin: torch.Tensor | None = None,
         overlap_shells: Sequence[torch.Tensor] | None = None,
         atom_mask: torch.Tensor | None = None,
+        descriptor_id: str | None = None,
     ) -> torch.Tensor:
         """Evaluate correction energy from features or projected density."""
 
@@ -332,12 +351,21 @@ class DeepXTBDPA4Model(nn.Module):
                 config=self.descriptor_config,
             )
             electronic_features = descriptor.fused
+            if (
+                descriptor_id is not None
+                and descriptor_id != descriptor.config.descriptor_id
+            ):
+                raise ValueError(
+                    "descriptor_id does not match the generated density descriptor"
+                )
+            descriptor_id = descriptor.config.descriptor_id
         return self.forward_from_features(
             geometry_features,
             electronic_features,
             atom_types,
             condition,
             atom_mask=atom_mask,
+            descriptor_id=descriptor_id,
         )
 
     def correction_from_density(
@@ -397,6 +425,7 @@ class DeepXTBDPA4Model(nn.Module):
             condition,
             electronic_features=descriptor.fused,
             atom_mask=atom_mask,
+            descriptor_id=descriptor.config.descriptor_id,
         )
         grad_charge, grad_spin = torch.autograd.grad(
             energy.sum(),
