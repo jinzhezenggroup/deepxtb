@@ -45,6 +45,15 @@ from .native_config import (
     resolve_native_library,
     select_native_library,
 )
+from .reference_data import (
+    BOHR_PER_ANGSTROM,
+    HARTREE_PER_EV,
+    ReferenceDataset,
+    ReferenceFrame,
+    load_reference_dataset,
+    load_reference_frames,
+    save_reference_dataset,
+)
 from .state import ChargeSpinCondition, validate_electronic_state
 from .toy import ToyBackend
 from .training import (
@@ -66,6 +75,7 @@ __all__ = [
     "BackendResult",
     "RadialInferenceBundle",
     "RadialInferenceConfig",
+    "BOHR_PER_ANGSTROM",
     "AtomicEnergyOffsetFit",
     "ChargeSpinCondition",
     "CorrectionResult",
@@ -75,6 +85,7 @@ __all__ = [
     "DeepXTBDPA4Model",
     "DeepXTBResult",
     "FeatureSet",
+    "HARTREE_PER_EV",
     "ImplicitAdjointResult",
     "NATIVE_ABI_VERSION",
     "NativeABICheck",
@@ -83,6 +94,8 @@ __all__ = [
     "NativeLibrarySelection",
     "PDMDescriptor",
     "NativeSCCBridge",
+    "ReferenceDataset",
+    "ReferenceFrame",
     "SCCBridge",
     "StructureInput",
     "ToyBackend",
@@ -99,6 +112,8 @@ __all__ = [
     "load_radial_inference_bundle",
     "load_training_frame",
     "load_training_frames",
+    "load_reference_dataset",
+    "load_reference_frames",
     "make_charge_spin_descriptor",
     "native_library_environment",
     "inspect_native_library",
@@ -111,6 +126,7 @@ __all__ = [
     "select_native_library",
     "save_radial_inference_bundle",
     "save_training_frame",
+    "save_reference_dataset",
     "scc_train_batch_step",
     "scc_train_step",
     "scc_train_step_implicit",

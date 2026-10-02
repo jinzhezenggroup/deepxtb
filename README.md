@@ -364,3 +364,47 @@ native projection contract is implemented and validated. The bundle does not
 serialize callables, native pointers, external DPA4/SeZR geometry, or CUDA
 deployment. The legacy `DeepXTBDPA4Model.save` checkpoint remains a training
 checkpoint and is not a safe interchange format.
+### Structure/reference manifests
+
+The DATA01 reader stores molecular structures and total reference labels in a
+versioned JSON manifest with one numeric NPZ file per frame. It is separate
+from the legacy feature/delta training-frame format.
+
+Loaded arrays are normalized to bohr, Hartree, and Hartree/bohr. Source
+metadata must state the method, source/version, units, energy kind, and
+electronic temperature value and unit; the supported unit is kelvin. Charge and
+multiplicity are explicit integer inputs, and the manifest schema version must
+be an exact integer. Validated atomic-number, coordinate, and force arrays are
+defensive copies exposed read-only; coordinate and force arrays must use finite
+real numeric dtypes, so booleans, text, object arrays, and complex inputs are
+rejected instead of silently coerced or truncated.
+
+    from deepxtb import ReferenceFrame, load_reference_dataset, save_reference_dataset
+
+    frame = ReferenceFrame.from_arrays(
+        frame_id="water-000",
+        group_id="water",
+        atomic_numbers=[8, 1, 1],
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.95, 0.0], [0.0, -0.95, 0.0]],
+        charge=0,
+        multiplicity=1,
+        method="reference-method",
+        source="published-source",
+        source_version="v1",
+        position_unit="angstrom",
+        energy=-75.0,
+        energy_unit="eV",
+        electronic_temperature=0.0,
+        electronic_temperature_unit="kelvin",
+    )
+    manifest = save_reference_dataset([frame], "dataset")
+    loaded = load_reference_dataset(manifest, require_energy=True)
+
+Force labels can be supplied in eV/angstrom or Hartree/bohr. If a source
+stores gradients, set force_convention="gradient" so the reader applies the
+force sign conversion. Unlabeled prediction frames keep energy and forces
+absent; requested training labels are checked explicitly. The strict reader
+rejects correction/delta labels and legacy feature NPZ files. Top-level
+metadata, per-frame metadata, and per-frame source-unit mappings are validated
+before any NPZ file is written, so an invalid manifest cannot leave a partial
+dataset behind.
