@@ -41,8 +41,8 @@ jobs:
       - name: Run portable core tests
         # test_backend.py currently contains developer-specific native-library
         # skip conditions. Until #63's native-test slice removes those paths and
-        # adds explicit markers, only the portable core module is a CI gate.
-        run: pytest tests/test_core.py -q
+        # adds explicit markers, only the portable core modules are CI gates.
+        run: pytest tests/test_core.py tests/test_reference_data.py -q
 
       - name: Verify installed package import
         run: |
