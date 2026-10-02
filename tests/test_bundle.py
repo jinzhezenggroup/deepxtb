@@ -320,6 +320,7 @@ def test_radial_bundle_rejects_non_integer_schema_version(
     "unknown_config",
     "path_only_identity",
     "duplicate_tensor_name",
+    "duplicate_tensor_array",
     "unknown_tensor_array",
     "tensor_dtype",
 ])
@@ -336,6 +337,10 @@ def test_radial_bundle_rejects_malformed_metadata_fields(tmp_path, mutation) -> 
     elif mutation == "duplicate_tensor_name":
         metadata["model"]["tensors"][1]["name"] = metadata["model"]["tensors"][0][
             "name"
+        ]
+    elif mutation == "duplicate_tensor_array":
+        metadata["model"]["tensors"][1]["array"] = metadata["model"]["tensors"][0][
+            "array"
         ]
     elif mutation == "unknown_tensor_array":
         metadata["model"]["tensors"][0]["array"] = "missing-array"
