@@ -307,3 +307,97 @@ def test_manifest_rejects_path_escape_and_aliases(tmp_path: Path) -> None:
     Path(alias_manifest).write_text(json.dumps(alias_document))
     with pytest.raises(ValueError, match="duplicate arrays entry"):
         load_reference_dataset(alias_manifest)
+
+
+def test_reference_frame_owns_read_only_array_inputs() -> None:
+    atomic_numbers = np.array([8, 1, 1], dtype=np.int64)
+    positions = np.array(
+        [[0.0, 0.0, 0.0], [0.0, 0.95, 0.0], [0.0, -0.95, 0.0]],
+        dtype=np.float64,
+    )
+    forces = np.array(
+        [[0.1, -0.2, 0.3], [-0.4, 0.5, -0.6], [0.7, -0.8, 0.9]],
+        dtype=np.float64,
+    )
+    frame = ReferenceFrame.from_arrays(
+        frame_id="owned",
+        group_id="water",
+        atomic_numbers=atomic_numbers,
+        positions=positions,
+        charge=0,
+        multiplicity=1,
+        method="m",
+        source="s",
+        source_version="v",
+        position_unit="bohr",
+        electronic_temperature=0.0,
+        forces=forces,
+        force_unit="hartree/bohr",
+        force_convention="force",
+    )
+
+    atomic_numbers[:] = 6
+    positions[:] = np.nan
+    forces[:] = np.nan
+
+    np.testing.assert_array_equal(frame.atomic_numbers, [8, 1, 1])
+    np.testing.assert_array_equal(
+        frame.positions,
+        [[0.0, 0.0, 0.0], [0.0, 0.95, 0.0], [0.0, -0.95, 0.0]],
+    )
+    np.testing.assert_array_equal(
+        frame.forces,
+        [[0.1, -0.2, 0.3], [-0.4, 0.5, -0.6], [0.7, -0.8, 0.9]],
+    )
+    assert not frame.atomic_numbers.flags.writeable
+    assert not frame.positions.flags.writeable
+    assert not frame.forces.flags.writeable
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("positions", np.zeros((3, 3), dtype=np.complex128)),
+        ("forces", np.zeros((3, 3), dtype=np.complex128)),
+    ],
+)
+def test_reference_frame_rejects_complex_geometry_and_forces(
+    field: str, value: np.ndarray
+) -> None:
+    kwargs: dict[str, object] = {
+        "frame_id": "complex",
+        "group_id": "water",
+        "atomic_numbers": np.array([8, 1, 1]),
+        "positions": np.zeros((3, 3)),
+        "charge": 0,
+        "multiplicity": 1,
+        "method": "m",
+        "source": "s",
+        "source_version": "v",
+        "position_unit": "bohr",
+        "electronic_temperature": 0.0,
+    }
+    kwargs[field] = value
+    if field == "forces":
+        kwargs.update(force_unit="hartree/bohr", force_convention="force")
+
+    with pytest.raises(ValueError, match=field):
+        ReferenceFrame.from_arrays(**kwargs)
+
+
+@pytest.mark.parametrize("schema_version", [1.5, True, "1"])
+def test_dataset_schema_version_requires_exact_integer(schema_version: object) -> None:
+    with pytest.raises(ValueError, match="exact integer"):
+        ReferenceDataset((make_frame(),), schema_version=schema_version)
+
+
+def test_save_validates_metadata_before_creating_frame_files(tmp_path: Path) -> None:
+    output = tmp_path / "invalid-metadata"
+    with pytest.raises(ValueError, match="JSON-compatible"):
+        save_reference_dataset(
+            [make_frame()],
+            output,
+            metadata={"invalid": float("nan")},
+        )
+
+    assert not output.exists()

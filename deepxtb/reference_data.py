@@ -96,12 +96,19 @@ def _exact_int(value: object, *, name: str, positive: bool = False) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be an exact integer")
     array = np.asarray(value)
-    if array.ndim != 0 or not np.issubdtype(array.dtype, np.number):
+    if (
+        array.ndim != 0
+        or not np.issubdtype(array.dtype, np.number)
+        or np.issubdtype(array.dtype, np.complexfloating)
+    ):
         raise ValueError(f"{name} must be an exact integer")
-    number = float(array.item())
-    if not np.isfinite(number) or number != float(int(number)):
-        raise ValueError(f"{name} must be an exact integer")
-    integer = int(number)
+    if np.issubdtype(array.dtype, np.integer):
+        integer = int(array.item())
+    else:
+        number = array.item()
+        if not np.isfinite(number) or number != np.floor(number):
+            raise ValueError(f"{name} must be an exact integer")
+        integer = int(number)
     if positive and integer < 1:
         raise ValueError(f"{name} must be a positive integer")
     return integer
@@ -130,26 +137,41 @@ def _atomic_numbers(value: object) -> np.ndarray:
         array.dtype, np.integer
     ):
         raise ValueError("atomic_numbers must contain integer values")
-    numbers = np.ascontiguousarray(array, dtype=np.int64)
+    numbers = np.array(array, dtype=np.int64, copy=True, order="C")
     if np.any(numbers < 1) or np.any(numbers > 118):
         raise ValueError("atomic_numbers must lie between 1 and 118")
+    numbers.setflags(write=False)
     return numbers
 
 
 def _positions(value: object, natom: int) -> np.ndarray:
-    array = np.ascontiguousarray(np.asarray(value, dtype=np.float64))
+    raw = np.asarray(value)
+    if np.issubdtype(raw.dtype, np.complexfloating):
+        raise ValueError("positions must be real numeric values")
+    try:
+        array = np.array(raw, dtype=np.float64, copy=True, order="C")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("positions must be real numeric values") from exc
     if array.shape != (natom, 3):
         raise ValueError(f"positions must have shape ({natom}, 3)")
     if not np.isfinite(array).all():
         raise ValueError("positions must be finite")
+    array.setflags(write=False)
     return array
 
 
 def _scalar_float(value: object, *, name: str) -> float:
     array = np.asarray(value)
-    if array.ndim != 0 or not np.issubdtype(array.dtype, np.number):
+    if (
+        array.ndim != 0
+        or not np.issubdtype(array.dtype, np.number)
+        or np.issubdtype(array.dtype, np.complexfloating)
+    ):
         raise ValueError(f"{name} must be a finite scalar")
-    result = float(array.item())
+    try:
+        result = float(array.item())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite scalar") from exc
     if not np.isfinite(result):
         raise ValueError(f"{name} must be finite")
     return result
@@ -181,11 +203,18 @@ def _energy(value: object | None) -> float | None:
 def _forces(value: object | None, natom: int) -> np.ndarray | None:
     if value is None:
         return None
-    array = np.ascontiguousarray(np.asarray(value, dtype=np.float64))
+    raw = np.asarray(value)
+    if np.issubdtype(raw.dtype, np.complexfloating):
+        raise ValueError("forces must be real numeric values")
+    try:
+        array = np.array(raw, dtype=np.float64, copy=True, order="C")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("forces must be real numeric values") from exc
     if array.shape != (natom, 3):
         raise ValueError(f"forces must have shape ({natom}, 3)")
     if not np.isfinite(array).all():
         raise ValueError("forces must be finite")
+    array.setflags(write=False)
     return array
 
 
@@ -438,11 +467,16 @@ class ReferenceDataset(Sequence[ReferenceFrame]):
         if len(set(frame_ids)) != len(frame_ids):
             raise ValueError("frame IDs must be unique")
         metadata = _json_mapping(self.metadata, name="metadata")
-        if int(self.schema_version) != REFERENCE_SCHEMA_VERSION:
+        schema_version = _exact_int(
+            self.schema_version,
+            name="schema_version",
+            positive=True,
+        )
+        if schema_version != REFERENCE_SCHEMA_VERSION:
             raise ValueError("unsupported reference dataset schema version")
         object.__setattr__(self, "frames", frames)
         object.__setattr__(self, "metadata", metadata)
-        object.__setattr__(self, "schema_version", REFERENCE_SCHEMA_VERSION)
+        object.__setattr__(self, "schema_version", schema_version)
 
     def __iter__(self) -> Iterator[ReferenceFrame]:
         return iter(self.frames)
@@ -558,6 +592,10 @@ def save_reference_dataset(
     ids = [frame.frame_id for frame in frame_list]
     if len(set(ids)) != len(ids):
         raise ValueError("frame IDs must be unique")
+    manifest_metadata = _json_mapping(
+        inherited_metadata if metadata is None else metadata,
+        name="metadata",
+    )
     target = Path(output)
     manifest_path = (
         target if target.suffix.lower() == ".json" else target / "manifest.json"
@@ -611,10 +649,7 @@ def save_reference_dataset(
     manifest = {
         "format": "deepxtb-reference",
         "schema_version": REFERENCE_SCHEMA_VERSION,
-        "metadata": _json_mapping(
-            inherited_metadata if metadata is None else metadata,
-            name="metadata",
-        ),
+        "metadata": manifest_metadata,
         "records": entries,
     }
     manifest_path.write_text(
