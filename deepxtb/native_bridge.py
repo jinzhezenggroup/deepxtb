@@ -330,6 +330,22 @@ class NativeSCCBridge(SCCBridge):
             raise ValueError(
                 "native_backend must be 'cpu', 'cuda-host-staged', or 'cuda-device'"
             )
+        if model.descriptor_config.mode == "smooth_trace":
+            if native_backend == "cuda-device":
+                raise ValueError(
+                    "smooth_trace descriptor is unsupported by "
+                    "native_backend=cuda-device"
+                )
+            if projection_mode != "native-shell":
+                raise ValueError(
+                    "smooth_trace descriptor requires projection_mode="
+                    "native-shell"
+                )
+            if model.descriptor_config.projection_id != "native-shell-v1":
+                raise ValueError(
+                    "smooth_trace descriptor requires projection_id="
+                    "native-shell-v1"
+                )
         if native_backend == "cuda-device" and geometry_builder is not None:
             raise ValueError(
                 "cuda-device currently uses the built-in radial geometry evaluator; "
@@ -859,7 +875,22 @@ class NativeSCCBridge(SCCBridge):
                         int(np.count_nonzero(local_mapping == atom))
                         for atom in range(atom_count)
                     )
-                if width < 1 or self.model.electronic_dim != 2 * width:
+                if width < 1:
+                    self._callback_error = ValueError(
+                        "native-shell projection width must be positive"
+                    )
+                    return _STATUS_INVALID_ARGUMENT
+                if self.model.descriptor_config.mode == "smooth_trace":
+                    expected_width = self.model.descriptor_config.expected_width(
+                        (width,)
+                    )
+                    if self.model.electronic_dim != expected_width:
+                        self._callback_error = ValueError(
+                            "model.electronic_dim must equal "
+                            "smooth_trace output width"
+                        )
+                        return _STATUS_INVALID_ARGUMENT
+                elif self.model.electronic_dim != 2 * width:
                     self._callback_error = ValueError(
                         "model.electronic_dim must equal twice the AO "
                         "projection width; "
@@ -897,6 +928,11 @@ class NativeSCCBridge(SCCBridge):
                         projection_assignments.append((ao, atom, slot))
                         counters[atom] += 1
                 if (counters == 0).any() or (counters > width).any():
+                    return _STATUS_INVALID_ARGUMENT
+                if (
+                    self.model.descriptor_config.mode == "smooth_trace"
+                    and (counters != width).any()
+                ):
                     return _STATUS_INVALID_ARGUMENT
                 overlap_shell_arrays = [projection]
                 projection_gradient_arrays = [None]
@@ -1120,6 +1156,7 @@ class NativeSCCBridge(SCCBridge):
                 "charge": float(molecular_charge),
                 "multiplicity": int(unpaired_electrons) + 1,
                 "nn_device": str(device),
+                "descriptor": result.descriptor.metadata,
             }
             return _STATUS_SUCCESS
         except BaseException as exc:  # ctypes callbacks must never unwind into C++.

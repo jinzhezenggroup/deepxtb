@@ -17,7 +17,7 @@ from .dataset import (
     fit_atomic_energy_offsets,
     write_training_frames,
 )
-from .descriptor import PDMDescriptor, make_charge_spin_descriptor
+from .descriptor import PDMDescriptor, PDMDescriptorConfig, make_charge_spin_descriptor
 from .force import compute_frozen_correction_force
 from .geometry import radial_feature_dim, radial_geometry_features
 from .implicit import ImplicitAdjointResult, implicit_adjoint_gradients
@@ -85,6 +85,7 @@ __all__ = [
     "NativeLibraryReport",
     "NativeLibrarySelection",
     "PDMDescriptor",
+    "PDMDescriptorConfig",
     "NativeSCCBridge",
     "ReferenceDataset",
     "ReferenceFrame",

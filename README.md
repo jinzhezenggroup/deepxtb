@@ -382,3 +382,19 @@ rejects correction/delta labels and legacy feature NPZ files. Top-level
 metadata, per-frame metadata, and per-frame source-unit mappings are validated
 before any NPZ file is written, so an invalid manifest cannot leave a partial
 dataset behind.
+
+
+## Smooth charge-spin reference
+
+The CPU reference path can use PDMDescriptorConfig in smooth_trace mode.
+It computes normalized traces of integer powers of each native-shell projected
+density matrix and even powers of the spin matrix, so repeated eigenvalues do
+not introduce eigenvalue sorting and alpha/beta exchange remains invariant.
+The configuration records separate projection and descriptor identities,
+normalization scale, power orders, shell sizes, and output width in callback
+metadata. Set the model electronic width to len(charge_orders) + len(spin_orders)
+per declared projection shell. The smooth reference currently requires
+projection_mode="native-shell" and the native-shell-v1 projection identity;
+NativeSCCBridge rejects cuda-device requests instead of switching
+representations silently. This is a CPU reference representation and does not
+claim full DPA4 or CUDA support.
