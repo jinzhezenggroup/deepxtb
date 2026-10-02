@@ -342,20 +342,25 @@ smoke test。直接推理解析力则使用 `force_mode="native"`。
 
 The supported radial CPU path has a separate inference bundle format. It stores
 model structure, dtype, output scale, atomic constants, radial cutoff and basis
-count, descriptor/projection IDs, supported elements and charge/multiplicity
-states, resolved SCC settings, and a name/version library identity in
-metadata.json. Numeric model tensors are stored in weights.npz with
-allow_pickle=False loading.
+count, descriptor/projection IDs and projection parameters, supported elements
+and charge/multiplicity states, resolved SCC settings, and a name/version
+library identity in `metadata.json`. Numeric model tensors are stored in
+`weights.npz` with `allow_pickle=False` loading.
 
-Use RadialInferenceConfig to record the resolved configuration and
-save_radial_inference_bundle to write a bundle directory. Load it with
-load_radial_inference_bundle and call predict_from_features or
-correction_from_density. The loader reconstructs only the built-in radial
-geometry and the declared PDM spectrum representation. It rejects unknown
-representations, malformed tensor names/shapes/dtypes, object arrays,
-path-only library identities, and CUDA devices.
+Use `RadialInferenceConfig` to record the resolved configuration and set
+`projection_id="native-shell-v1"` with
+`projection_parameters={"shell_sizes": [..]}`. The fused electronic width is
+exactly twice the sum of those shell sizes; save/load and density inference
+reject any mismatch. Load it with `load_radial_inference_bundle` and call
+`predict_from_features` or `correction_from_density`. The loader reconstructs
+only the built-in radial geometry and the declared native-shell PDM spectrum.
+It rejects unknown representations, malformed tensor names/shapes/dtypes,
+object arrays, unsupported charge/multiplicity states, non-finite runtime
+inputs, path-only library identities, and CUDA devices.
 
 This bundle is a CPU FP32/FP64 inference format for the radial reference path.
-It does not serialize callables, native pointers, external DPA4/SeZR geometry,
-or CUDA deployment. The legacy DeepXTBDPA4Model.save checkpoint remains a
-training checkpoint and is not a safe interchange format.
+The `deeptab-108-v1` representation is not serialized by this format until its
+native projection contract is implemented and validated. The bundle does not
+serialize callables, native pointers, external DPA4/SeZR geometry, or CUDA
+deployment. The legacy `DeepXTBDPA4Model.save` checkpoint remains a training
+checkpoint and is not a safe interchange format.

@@ -28,7 +28,18 @@ _VERSION = 1
 _METADATA_NAME = "metadata.json"
 _WEIGHTS_NAME = "weights.npz"
 _DESCRIPTOR_ID = "pdm-spectrum-v1"
-_PROJECTION_IDS = frozenset({"native-shell-v1", "deeptab-108-v1"})
+_PROJECTION_IDS = frozenset({"native-shell-v1"})
+_PROJECTION_PARAMETER_KEYS = frozenset({"shell_sizes"})
+_MAX_N_RADIAL = 256
+_MAX_PROJECTION_SHELLS = 64
+_MAX_SHELL_SIZE = 64
+_MAX_PROJECTION_WIDTH = 2048
+_MAX_GEOMETRY_DIM = _MAX_N_RADIAL + 3
+_MAX_ELECTRONIC_DIM = 2 * _MAX_PROJECTION_WIDTH
+_MAX_HIDDEN_DIM = 2048
+_MAX_TENSOR_ELEMENTS = 20_000_000
+_MAX_OUTPUT_SCALE = 1.0e6
+_MAX_SCC_ITERATIONS = 1_000_000
 _REQUIRED_SCC_KEYS = frozenset(
     {
         "method",
@@ -61,11 +72,19 @@ def _finite_float(value: object, *, name: str) -> float:
     return result
 
 
-def _positive_int(value: object, *, name: str) -> int:
+def _positive_int(
+    value: object, *, name: str, maximum: int | None = None
+) -> int:
     """Normalize one positive JSON integer."""
 
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive integer")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 1
+        or (maximum is not None and value > maximum)
+    ):
+        limit = f" <= {maximum}" if maximum is not None else ""
+        raise ValueError(f"{name} must be a positive integer{limit}")
     return int(value)
 
 
@@ -97,6 +116,7 @@ class RadialInferenceConfig:
     cutoff: float
     descriptor_id: str
     projection_id: str
+    projection_parameters: Mapping[str, object]
     coordinate_unit: str
     energy_unit: str
     supported_atomic_numbers: tuple[int, ...]
@@ -108,7 +128,9 @@ class RadialInferenceConfig:
     def __post_init__(self) -> None:
         """Validate the serialized capability boundary."""
 
-        n_radial = _positive_int(self.n_radial, name="n_radial")
+        n_radial = _positive_int(
+            self.n_radial, name="n_radial", maximum=_MAX_N_RADIAL
+        )
         cutoff = _finite_float(self.cutoff, name="cutoff")
         if cutoff <= 0.0:
             raise ValueError("cutoff must be positive")
@@ -119,6 +141,39 @@ class RadialInferenceConfig:
             )
         if self.projection_id not in _PROJECTION_IDS:
             raise ValueError(f"unsupported projection_id: {self.projection_id!r}")
+        parameters = dict(self.projection_parameters)
+        if set(parameters) != _PROJECTION_PARAMETER_KEYS:
+            missing = sorted(_PROJECTION_PARAMETER_KEYS - set(parameters))
+            extra = sorted(set(parameters) - _PROJECTION_PARAMETER_KEYS)
+            details = []
+            if missing:
+                details.append(f"missing {missing}")
+            if extra:
+                details.append(f"unknown {extra}")
+            raise ValueError(
+                "projection_parameters are invalid: " + ", ".join(details)
+            )
+        shell_sizes_value = parameters["shell_sizes"]
+        if not isinstance(shell_sizes_value, (list, tuple)):
+            raise ValueError("projection_parameters.shell_sizes must be an array")
+        if not shell_sizes_value or len(shell_sizes_value) > _MAX_PROJECTION_SHELLS:
+            raise ValueError(
+                "projection_parameters.shell_sizes must contain 1 to "
+                f"{_MAX_PROJECTION_SHELLS} entries"
+            )
+        shell_sizes = tuple(
+            _positive_int(
+                value,
+                name="projection_parameters.shell_sizes entry",
+                maximum=_MAX_SHELL_SIZE,
+            )
+            for value in shell_sizes_value
+        )
+        projection_width = sum(shell_sizes)
+        if projection_width > _MAX_PROJECTION_WIDTH:
+            raise ValueError(
+                "projection_parameters.shell_sizes exceed the supported width"
+            )
         if self.coordinate_unit != "bohr":
             raise ValueError("radial CPU bundles require coordinate_unit='bohr'")
         if self.energy_unit != "hartree":
@@ -175,7 +230,9 @@ class RadialInferenceConfig:
             name="scc_settings.electronic_temperature",
         )
         _positive_int(
-            settings["max_scc_iterations"], name="scc_settings.max_scc_iterations"
+            settings["max_scc_iterations"],
+            name="scc_settings.max_scc_iterations",
+            maximum=_MAX_SCC_ITERATIONS,
         )
         for key in ("charge_tolerance", "energy_tolerance"):
             tolerance = _finite_float(settings[key], name=f"scc_settings.{key}")
@@ -198,6 +255,9 @@ class RadialInferenceConfig:
 
         object.__setattr__(self, "n_radial", n_radial)
         object.__setattr__(self, "cutoff", cutoff)
+        object.__setattr__(
+            self, "projection_parameters", {"shell_sizes": list(shell_sizes)}
+        )
         object.__setattr__(self, "supported_atomic_numbers", numbers)
         object.__setattr__(self, "supported_states", states)
         object.__setattr__(self, "scc_settings", settings)
@@ -211,6 +271,9 @@ class RadialInferenceConfig:
             "cutoff": self.cutoff,
             "descriptor_id": self.descriptor_id,
             "projection_id": self.projection_id,
+            "projection_parameters": {
+                "shell_sizes": list(self.projection_shell_sizes)
+            },
             "coordinate_unit": self.coordinate_unit,
             "energy_unit": self.energy_unit,
             "supported_atomic_numbers": list(self.supported_atomic_numbers),
@@ -219,6 +282,18 @@ class RadialInferenceConfig:
             "library_identity": dict(self.library_identity),
             "native_backend": self.native_backend,
         }
+
+    @property
+    def projection_shell_sizes(self) -> tuple[int, ...]:
+        """Return the declared native-shell projection widths."""
+
+        return tuple(self.projection_parameters["shell_sizes"])  # type: ignore[arg-type]
+
+    @property
+    def electronic_dim(self) -> int:
+        """Return the fused charge+spin descriptor width for this projection."""
+
+        return 2 * sum(self.projection_shell_sizes)
 
     @classmethod
     def from_dict(cls, payload: object) -> "RadialInferenceConfig":
@@ -231,6 +306,7 @@ class RadialInferenceConfig:
             "cutoff",
             "descriptor_id",
             "projection_id",
+            "projection_parameters",
             "coordinate_unit",
             "energy_unit",
             "supported_atomic_numbers",
@@ -252,13 +328,22 @@ class RadialInferenceConfig:
             normalized_states.append((state[0], state[1]))
         settings = payload["scc_settings"]
         identity = payload["library_identity"]
-        if not isinstance(settings, dict) or not isinstance(identity, dict):
-            raise ValueError("scc_settings and library_identity must be objects")
+        projection_parameters = payload["projection_parameters"]
+        if (
+            not isinstance(settings, dict)
+            or not isinstance(identity, dict)
+            or not isinstance(projection_parameters, dict)
+        ):
+            raise ValueError(
+                "projection_parameters, scc_settings and library_identity "
+                "must be objects"
+            )
         return cls(
             n_radial=payload["n_radial"],
             cutoff=payload["cutoff"],
             descriptor_id=payload["descriptor_id"],
             projection_id=payload["projection_id"],
+            projection_parameters=projection_parameters,
             coordinate_unit=payload["coordinate_unit"],
             energy_unit=payload["energy_unit"],
             supported_atomic_numbers=tuple(numbers),
@@ -276,6 +361,117 @@ class RadialInferenceBundle:
     model: DeepXTBDPA4Model
     config: RadialInferenceConfig
 
+    def _validate_condition(
+        self, condition: ChargeSpinCondition | torch.Tensor
+    ) -> None:
+        """Reject conditions outside the states declared by this bundle."""
+
+        if isinstance(condition, ChargeSpinCondition):
+            states = ((condition.charge, condition.multiplicity),)
+        else:
+            try:
+                value = torch.as_tensor(condition)
+                if value.is_complex() or not torch.isfinite(value).all():
+                    raise ValueError("condition must be finite real values")
+            except (TypeError, RuntimeError) as exc:
+                raise ValueError("condition must be a finite tensor") from exc
+            if value.ndim == 1:
+                if value.shape != (3,):
+                    raise ValueError("condition must have shape (3,) or (batch, 3)")
+                rows = value.reshape(1, 3)
+            elif value.ndim == 2 and value.shape[1] == 3:
+                rows = value
+            else:
+                raise ValueError("condition must have shape (3,) or (batch, 3)")
+            states = []
+            for charge_value, uhf_value, channels_value in rows.detach().cpu().tolist():
+                charge_float = float(charge_value)
+                uhf_float = float(uhf_value)
+                channels_float = float(channels_value)
+                if (
+                    not math.isfinite(charge_float)
+                    or not math.isfinite(uhf_float)
+                    or not math.isfinite(channels_float)
+                    or charge_float != math.trunc(charge_float)
+                    or uhf_float != math.trunc(uhf_float)
+                    or channels_float != math.trunc(channels_float)
+                ):
+                    raise ValueError(
+                        "condition charge, uhf and spin_channels must be integers"
+                    )
+                charge = int(charge_float)
+                uhf = int(uhf_float)
+                channels = int(channels_float)
+                multiplicity = uhf + 1
+                expected_channels = 1 if multiplicity == 1 else 2
+                if multiplicity < 1 or channels != expected_channels:
+                    raise ValueError("condition has an invalid spin encoding")
+                states.append((charge, multiplicity))
+        for state in states:
+            if state not in self.config.supported_states:
+                raise ValueError(
+                    "condition state is outside the bundle domain: "
+                    f"charge={state[0]}, multiplicity={state[1]}"
+                )
+
+    @staticmethod
+    def _finite_input(value: object, *, name: str) -> torch.Tensor:
+        """Return a real finite tensor without detaching autograd."""
+
+        try:
+            tensor = torch.as_tensor(value)
+            if tensor.is_complex() or not torch.isfinite(tensor).all():
+                raise ValueError(f"{name} must contain only finite real values")
+        except (TypeError, RuntimeError) as exc:
+            raise ValueError(f"{name} must be a finite tensor") from exc
+        return tensor
+
+    def _validate_projection_inputs(
+        self,
+        density_charge: torch.Tensor,
+        overlap_shells: Sequence[torch.Tensor],
+        density_spin: torch.Tensor | None,
+        *,
+        atom_count: int,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor | None]:
+        """Validate the declared native-shell projection before model evaluation."""
+
+        charge = self._finite_input(density_charge, name="density_charge")
+        if charge.ndim < 2 or charge.shape[-1] != charge.shape[-2]:
+            raise ValueError("density_charge must end in a square matrix")
+        try:
+            shells = tuple(overlap_shells)
+        except TypeError as exc:
+            raise ValueError("overlap_shells must be a sequence") from exc
+        expected_sizes = self.config.projection_shell_sizes
+        if len(shells) != len(expected_sizes):
+            raise ValueError(
+                "overlap_shells do not match the declared native-shell projection"
+            )
+        nao = int(charge.shape[-1])
+        validated_shells: list[torch.Tensor] = []
+        for index, (overlap, expected_size) in enumerate(
+            zip(shells, expected_sizes, strict=True)
+        ):
+            tensor = self._finite_input(overlap, name=f"overlap_shells[{index}]")
+            if (
+                tensor.ndim != 3
+                or int(tensor.shape[0]) != nao
+                or int(tensor.shape[1]) != atom_count
+                or int(tensor.shape[2]) != expected_size
+            ):
+                raise ValueError(
+                    f"overlap_shells[{index}] does not match the declared "
+                    "native-shell projection"
+                )
+            validated_shells.append(tensor)
+        spin = None
+        if density_spin is not None:
+            spin = self._finite_input(density_spin, name="density_spin")
+            if spin.shape != charge.shape:
+                raise ValueError("density_spin and density_charge shapes differ")
+        return charge, tuple(validated_shells), spin
+
     def geometry_features(
         self,
         atomic_numbers: torch.Tensor,
@@ -286,6 +482,16 @@ class RadialInferenceBundle:
         """Build the bundle's declared radial geometry representation."""
 
         numbers = torch.as_tensor(atomic_numbers)
+        if numbers.is_complex() or numbers.dtype == torch.bool:
+            raise ValueError("atomic_numbers must be finite integer values")
+        try:
+            numeric_numbers = numbers.to(dtype=torch.float64)
+            if not torch.isfinite(numeric_numbers).all() or not torch.equal(
+                numeric_numbers, numeric_numbers.round()
+            ):
+                raise ValueError("atomic_numbers must be finite integer values")
+        except (TypeError, RuntimeError) as exc:
+            raise ValueError("atomic_numbers must be finite integer values") from exc
         if numbers.ndim not in (1, 2):
             raise ValueError(
                 "atomic_numbers must have shape (natom,) or (batch, natom)"
@@ -317,9 +523,13 @@ class RadialInferenceBundle:
     ) -> torch.Tensor:
         """Predict correction energy from explicit electronic features."""
 
+        self._validate_condition(condition)
+        electronic = self._finite_input(
+            electronic_features, name="electronic_features"
+        )
         return self.model.forward_from_features(
             self.geometry_features(atomic_numbers, positions, atom_mask=atom_mask),
-            electronic_features,
+            electronic,
             atomic_numbers,
             condition,
             atom_mask=atom_mask,
@@ -340,13 +550,25 @@ class RadialInferenceBundle:
     ) -> CorrectionResult:
         """Return correction energy and AO potentials using the declared PDM."""
 
+        self._validate_condition(condition)
+        numbers = torch.as_tensor(atomic_numbers)
+        if numbers.ndim not in (1, 2):
+            raise ValueError(
+                "atomic_numbers must have shape (natom,) or (batch, natom)"
+            )
+        charge, shells, spin = self._validate_projection_inputs(
+            density_charge,
+            overlap_shells,
+            density_spin,
+            atom_count=int(numbers.shape[-1]),
+        )
         return self.model.correction_from_density(
             self.geometry_features(atomic_numbers, positions, atom_mask=atom_mask),
             atomic_numbers,
             condition,
-            density_charge,
-            overlap_shells,
-            density_spin,
+            charge,
+            shells,
+            spin,
             atom_mask=atom_mask,
             create_graph=create_graph,
             detach_density=detach_density,
@@ -424,6 +646,10 @@ def save_radial_inference_bundle(
         raise ValueError(
             "model.geometry_dim does not match the configured radial feature width"
         )
+    if model.electronic_dim != config.electronic_dim:
+        raise ValueError(
+            "model.electronic_dim does not match the declared native-shell projection"
+        )
     if model.max_atomic_number < max(config.supported_atomic_numbers):
         raise ValueError("model max_atomic_number is smaller than the bundle domain")
 
@@ -448,7 +674,12 @@ def save_radial_inference_bundle(
     metadata_tmp.replace(target / _METADATA_NAME)
 
 
-def _load_model(metadata: object, arrays: Mapping[str, np.ndarray]) -> DeepXTBDPA4Model:
+def _load_model(
+    metadata: object,
+    arrays: Mapping[str, np.ndarray],
+    *,
+    config: RadialInferenceConfig,
+) -> DeepXTBDPA4Model:
     """Validate numeric NPZ tensors and reconstruct the model."""
 
     if not isinstance(metadata, dict):
@@ -457,22 +688,71 @@ def _load_model(metadata: object, arrays: Mapping[str, np.ndarray]) -> DeepXTBDP
         raise ValueError("bundle model metadata has missing or unknown fields")
     if metadata["class"] != "DeepXTBDPA4Model":
         raise ValueError("bundle contains an unsupported model class")
-    init_args = metadata["init_args"]
-    if not isinstance(init_args, dict) or set(init_args) != _MODEL_INIT_KEYS:
-        raise ValueError("bundle model init_args are missing or unknown")
-    try:
-        model = DeepXTBDPA4Model(**init_args)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid model init_args: {exc}") from exc
     dtype_name = metadata["dtype"]
-    if dtype_name == "float64":
-        model = model.double()
-    elif dtype_name != "float32":
+    if type(dtype_name) is not str or dtype_name not in {"float32", "float64"}:
         raise ValueError(f"unsupported model dtype: {dtype_name!r}")
-
     tensors = metadata["tensors"]
     if not isinstance(tensors, list) or not tensors:
         raise ValueError("bundle must contain at least one model tensor")
+
+    init_args = metadata["init_args"]
+    if not isinstance(init_args, dict) or set(init_args) != _MODEL_INIT_KEYS:
+        raise ValueError("bundle model init_args are missing or unknown")
+    geometry_dim = _positive_int(
+        init_args["geometry_dim"],
+        name="model init_args.geometry_dim",
+        maximum=_MAX_GEOMETRY_DIM,
+    )
+    electronic_dim = _positive_int(
+        init_args["electronic_dim"],
+        name="model init_args.electronic_dim",
+        maximum=_MAX_ELECTRONIC_DIM,
+    )
+    hidden_dim = _positive_int(
+        init_args["hidden_dim"],
+        name="model init_args.hidden_dim",
+        maximum=_MAX_HIDDEN_DIM,
+    )
+    max_atomic_number = _positive_int(
+        init_args["max_atomic_number"],
+        name="model init_args.max_atomic_number",
+        maximum=118,
+    )
+    output_scale = _finite_float(
+        init_args["output_scale"], name="model init_args.output_scale"
+    )
+    if abs(output_scale) > _MAX_OUTPUT_SCALE:
+        raise ValueError(
+            "model init_args.output_scale exceeds the supported magnitude"
+        )
+    fit_element_constants = init_args["fit_element_constants"]
+    if type(fit_element_constants) is not bool:
+        raise ValueError("model init_args.fit_element_constants must be a boolean")
+    if geometry_dim != radial_feature_dim(config.n_radial):
+        raise ValueError("bundle model width does not match radial configuration")
+    if electronic_dim != config.electronic_dim:
+        raise ValueError(
+            "bundle model electronic_dim does not match the declared "
+            "native-shell projection"
+        )
+    if max_atomic_number < max(config.supported_atomic_numbers):
+        raise ValueError("bundle element domain exceeds model max_atomic_number")
+
+    normalized_init_args = {
+        "geometry_dim": geometry_dim,
+        "electronic_dim": electronic_dim,
+        "hidden_dim": hidden_dim,
+        "max_atomic_number": max_atomic_number,
+        "output_scale": output_scale,
+        "fit_element_constants": fit_element_constants,
+    }
+    try:
+        model = DeepXTBDPA4Model(**normalized_init_args)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid model init_args: {exc}") from exc
+    if dtype_name == "float64":
+        model = model.double()
+
     expected = model.state_dict()
     loaded: dict[str, torch.Tensor] = {}
     seen_names: set[str] = set()
@@ -485,21 +765,28 @@ def _load_model(metadata: object, arrays: Mapping[str, np.ndarray]) -> DeepXTBDP
         name = item["name"]
         array_key = item["array"]
         shape = item["shape"]
-        dtype_name = item["dtype"]
+        tensor_dtype = item["dtype"]
         if (
             not isinstance(name, str)
             or not isinstance(array_key, str)
             or name in seen_names
             or array_key in seen_arrays
             or not isinstance(shape, list)
-            or not all(isinstance(value, int) and value >= 0 for value in shape)
-            or not isinstance(dtype_name, str)
+            or not all(type(value) is int and value >= 0 for value in shape)
+            or not isinstance(tensor_dtype, str)
         ):
             raise ValueError("malformed model tensor metadata")
+        element_count = 1
+        for dimension in shape:
+            element_count *= dimension
+            if element_count > _MAX_TENSOR_ELEMENTS:
+                raise ValueError(f"tensor {name!r} exceeds the supported size")
         if name not in expected or array_key not in arrays:
             raise ValueError("bundle tensor names or array keys do not match the model")
         array = np.asarray(arrays[array_key])
-        if array.dtype.kind == "O" or array.dtype.str != dtype_name:
+        if array.size > _MAX_TENSOR_ELEMENTS:
+            raise ValueError(f"tensor {name!r} exceeds the supported size")
+        if array.dtype.kind == "O" or array.dtype.str != tensor_dtype:
             raise ValueError(f"tensor {name!r} has an unexpected dtype")
         if list(array.shape) != shape:
             raise ValueError(f"tensor {name!r} has an unexpected shape")
@@ -513,7 +800,10 @@ def _load_model(metadata: object, arrays: Mapping[str, np.ndarray]) -> DeepXTBDP
         seen_arrays.add(array_key)
     if seen_names != set(expected) or set(arrays) != seen_arrays:
         raise ValueError("bundle tensors do not exactly match the model state")
-    model.load_state_dict(loaded, strict=True)
+    try:
+        model.load_state_dict(loaded, strict=True)
+    except RuntimeError as exc:
+        raise ValueError("bundle tensors do not match the model state") from exc
     return model
 
 
@@ -546,7 +836,9 @@ def load_radial_inference_bundle(
         "config",
     }:
         raise ValueError("bundle metadata has missing or unknown fields")
-    if metadata["format"] != _FORMAT or metadata["version"] != _VERSION:
+    if metadata["format"] != _FORMAT or (
+        type(metadata["version"]) is not int or metadata["version"] != _VERSION
+    ):
         raise ValueError("unsupported radial inference bundle format")
     config = RadialInferenceConfig.from_dict(metadata["config"])
     try:
@@ -557,11 +849,7 @@ def load_radial_inference_bundle(
             }
     except (OSError, ValueError, TypeError) as exc:
         raise ValueError("could not read numeric bundle weights") from exc
-    model = _load_model(metadata["model"], arrays)
-    if model.geometry_dim != radial_feature_dim(config.n_radial):
-        raise ValueError("bundle model width does not match radial configuration")
-    if max(config.supported_atomic_numbers) > model.max_atomic_number:
-        raise ValueError("bundle element domain exceeds model max_atomic_number")
+    model = _load_model(metadata["model"], arrays, config=config)
     if dtype is not None:
         model = model.to(dtype=dtype)
     return RadialInferenceBundle(model=model, config=config)
