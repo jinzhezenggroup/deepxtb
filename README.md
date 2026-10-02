@@ -337,3 +337,25 @@ srun --partition=main --gres=gpu:5090:1 --nodes=1 --ntasks=1 \
 如需在 device-side 路径训练力，在同一命令追加 `--force-training`；训练会启用
 完整 SCC 中心差分 stencil 作为混合二阶导 fallback，适合小分子 correctness
 smoke test。直接推理解析力则使用 `force_mode="native"`。
+
+## Radial CPU inference bundle
+
+The supported radial CPU path has a separate inference bundle format. It stores
+model structure, dtype, output scale, atomic constants, radial cutoff and basis
+count, descriptor/projection IDs, supported elements and charge/multiplicity
+states, resolved SCC settings, and a name/version library identity in
+metadata.json. Numeric model tensors are stored in weights.npz with
+allow_pickle=False loading.
+
+Use RadialInferenceConfig to record the resolved configuration and
+save_radial_inference_bundle to write a bundle directory. Load it with
+load_radial_inference_bundle and call predict_from_features or
+correction_from_density. The loader reconstructs only the built-in radial
+geometry and the declared PDM spectrum representation. It rejects unknown
+representations, malformed tensor names/shapes/dtypes, object arrays,
+path-only library identities, and CUDA devices.
+
+This bundle is a CPU FP32/FP64 inference format for the radial reference path.
+It does not serialize callables, native pointers, external DPA4/SeZR geometry,
+or CUDA deployment. The legacy DeepXTBDPA4Model.save checkpoint remains a
+training checkpoint and is not a safe interchange format.

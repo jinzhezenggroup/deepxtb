@@ -7,6 +7,12 @@ released xTBloom package.
 """
 
 from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
+from .bundle import (
+    RadialInferenceBundle,
+    RadialInferenceConfig,
+    load_radial_inference_bundle,
+    save_radial_inference_bundle,
+)
 from .calculator import DeepXTBCalculator, DeepXTBResult
 from .dataset import (
     AtomicEnergyOffsetFit,
@@ -58,6 +64,8 @@ from .training import (
 
 __all__ = [
     "BackendResult",
+    "RadialInferenceBundle",
+    "RadialInferenceConfig",
     "AtomicEnergyOffsetFit",
     "ChargeSpinCondition",
     "CorrectionResult",
@@ -88,6 +96,7 @@ __all__ = [
     "compute_frozen_correction_force",
     "correction_loss",
     "fit_atomic_energy_offsets",
+    "load_radial_inference_bundle",
     "load_training_frame",
     "load_training_frames",
     "make_charge_spin_descriptor",
@@ -100,6 +109,7 @@ __all__ = [
     "radial_geometry_features",
     "resolve_native_library",
     "select_native_library",
+    "save_radial_inference_bundle",
     "save_training_frame",
     "scc_train_batch_step",
     "scc_train_step",
