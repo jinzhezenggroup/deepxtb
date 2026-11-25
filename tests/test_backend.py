@@ -17,6 +17,7 @@ from deepxtb import (
     BackendResult,
     DeepXTBCalculator,
     DeepXTBDPA4Model,
+    DifferentiableSCCBatchResult,
     DifferentiableSCCResult,
     NativeSCCBridge,
     SCCValidationError,
@@ -1463,3 +1464,90 @@ def test_calculator_rejects_diagnostic_public_result() -> None:
             structure.atomic_numbers,
             structure.positions,
         )
+
+
+def test_zero_force_weight_skips_scc_force_requests() -> None:
+    """Inactive force labels do not trigger single or ragged force solves."""
+
+    class CountingBridge:
+        def __init__(self) -> None:
+            self.requests: list[bool] = []
+
+        def self_consistent_torch(
+            self,
+            structure: StructureInput,
+            *,
+            correction_model: DeepXTBDPA4Model,
+            backend: XTBloomBackend,
+            request_forces: bool = False,
+        ) -> DifferentiableSCCResult:
+            del backend
+            self.requests.append(request_forces)
+            energy = next(correction_model.parameters()).reshape(-1)[0]
+            forces = (
+                energy.expand(structure.atomic_numbers.size, 3)
+                if request_forces
+                else None
+            )
+            return DifferentiableSCCResult(energy=energy, forces=forces)
+
+        def self_consistent_torch_batch(
+            self,
+            structures: list[StructureInput],
+            *,
+            correction_model: DeepXTBDPA4Model,
+            backend: XTBloomBackend,
+            request_forces: bool = False,
+        ) -> DifferentiableSCCBatchResult:
+            del backend
+            self.requests.append(request_forces)
+            parameter = next(correction_model.parameters()).reshape(-1)[0]
+            energies = torch.stack(
+                [parameter + float(index) for index in range(len(structures))]
+            )
+            if not request_forces:
+                return DifferentiableSCCBatchResult(energies=energies)
+            max_atoms = max(item.atomic_numbers.size for item in structures)
+            forces = energies[:, None, None].expand(-1, max_atoms, 3)
+            atom_mask = torch.zeros(
+                (len(structures), max_atoms), dtype=torch.bool
+            )
+            for index, structure in enumerate(structures):
+                atom_mask[index, : structure.atomic_numbers.size] = True
+            return DifferentiableSCCBatchResult(
+                energies=energies,
+                forces=forces,
+                atom_mask=atom_mask,
+            )
+
+    torch.manual_seed(20260915)
+    model = DeepXTBDPA4Model(2, 2, hidden_dim=4).double()
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    bridge = CountingBridge()
+    structure = StructureInput(
+        np.array([1, 1]),
+        np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
+    )
+
+    single_metrics = scc_train_step(
+        model,
+        bridge,
+        structure,
+        target_energy=0.0,
+        target_forces=np.zeros((2, 3)),
+        optimizer=optimizer,
+        force_weight=0.0,
+    )
+    batch_metrics = scc_train_batch_step(
+        model,
+        bridge,
+        [structure, structure],
+        target_energies=np.zeros(2),
+        target_forces=[np.zeros((2, 3)), np.zeros((2, 3))],
+        optimizer=optimizer,
+        force_weight=0.0,
+    )
+
+    assert bridge.requests == [False, False]
+    assert single_metrics["force_loss"] == 0.0
+    assert batch_metrics["force_loss"] == 0.0

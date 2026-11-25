@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import pytest
 import torch
@@ -13,6 +15,7 @@ from deepxtb import (
     SCCValidationError,
     StructureInput,
     ToyBackend,
+    TrainingBatch,
     TrainingFrame,
     build_and_write_dataset,
     build_training_frame,
@@ -319,6 +322,11 @@ def test_training_batch_supports_variable_atoms_and_checkpoint(tmp_path) -> None
     )
     with pytest.raises(ValueError, match="feature Jacobian"):
         correction_loss(model, no_jacobian)
+    inactive_loss, inactive_diagnostics = correction_loss(
+        model, no_jacobian, force_weight=0.0
+    )
+    assert torch.isfinite(inactive_loss)
+    assert inactive_diagnostics["force_loss"].item() == 0.0
 
     frame_path = tmp_path / "frame.npz"
     frame_to_save = frame(2, ChargeSpinCondition(), 0.2)
@@ -512,4 +520,137 @@ def test_dataset_builder_rejects_diagnostic_scc_result() -> None:
             baseline_backend=DiagnosticBackend(),
             reference_backend=DiagnosticBackend(),
             feature_builder=lambda *_: None,
+        )
+
+
+def _training_update_fixture(
+    *, target_energy: float = 1.0
+) -> tuple[DeepXTBDPA4Model, TrainingBatch]:
+    """Build a small feature batch with a deterministic trainable path."""
+
+    torch.manual_seed(20260915)
+    model = DeepXTBDPA4Model(2, 2, hidden_dim=4).double()
+    frame = TrainingFrame(
+        atomic_numbers=np.array([1, 1]),
+        geometry_features=np.array([[0.2, -0.1], [0.3, 0.4]]),
+        electronic_features=np.array([[0.5, 0.1], [-0.2, 0.6]]),
+        condition=ChargeSpinCondition(),
+        energy=target_energy,
+    )
+    return model, collate_training_frames([frame])
+
+
+def _assert_optimizer_state_unchanged(
+    optimizer: torch.optim.Optimizer, before: dict[str, object]
+) -> None:
+    """Compare optimizer state tensors and scalar configuration exactly."""
+
+    after = optimizer.state_dict()
+    assert after["param_groups"] == before["param_groups"]
+    before_state = before["state"]
+    after_state = after["state"]
+    assert before_state.keys() == after_state.keys()
+    for key, values in before_state.items():
+        current = after_state[key]
+        assert current.keys() == values.keys()
+        for name, value in values.items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(current[name], value)
+            else:
+                assert current[name] == value
+
+
+@pytest.mark.parametrize("optimizer_kind", ["sgd", "adam"])
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), -float("inf")])
+def test_checked_update_rejects_nonfinite_loss_without_state_mutation(
+    optimizer_kind: str, nonfinite: float,
+) -> None:
+    """A non-finite loss cannot initialize or advance an optimizer."""
+
+    model, batch = _training_update_fixture()
+    if optimizer_kind == "sgd":
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2, momentum=0.9)
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-2)
+    train_step(model, batch, optimizer, force_weight=0.0)
+    parameters_before = [parameter.detach().clone() for parameter in model.parameters()]
+    optimizer_before = copy.deepcopy(optimizer.state_dict())
+    batch.energies.fill_(nonfinite)
+
+    with pytest.raises(FloatingPointError, match="non-finite loss"):
+        train_step(model, batch, optimizer, force_weight=0.0)
+
+    for parameter, before in zip(model.parameters(), parameters_before, strict=True):
+        torch.testing.assert_close(parameter, before)
+    _assert_optimizer_state_unchanged(optimizer, optimizer_before)
+
+
+@pytest.mark.parametrize("optimizer_kind", ["sgd", "adam"])
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), -float("inf")])
+def test_checked_update_rejects_bad_gradient_without_state_mutation(
+    optimizer_kind: str, nonfinite: float,
+) -> None:
+    """One invalid active gradient blocks the whole optimizer update."""
+
+    model, batch = _training_update_fixture(target_energy=2.0)
+    if optimizer_kind == "sgd":
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2, momentum=0.9)
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-2)
+    train_step(model, batch, optimizer, force_weight=0.0)
+    parameters_before = [parameter.detach().clone() for parameter in model.parameters()]
+    optimizer_before = copy.deepcopy(optimizer.state_dict())
+    parameter = model.fitting.layers[4].bias
+    hook = parameter.register_hook(
+        lambda gradient: torch.full_like(gradient, nonfinite)
+    )
+    try:
+        with pytest.raises(FloatingPointError, match="fitting.layers.4.bias"):
+            train_step(model, batch, optimizer, force_weight=0.0)
+    finally:
+        hook.remove()
+
+    for current, before in zip(model.parameters(), parameters_before, strict=True):
+        torch.testing.assert_close(current, before)
+    _assert_optimizer_state_unchanged(optimizer, optimizer_before)
+
+
+def test_checked_update_allows_frozen_and_unused_parameters() -> None:
+    """Frozen branches and genuinely unused trainable parameters are explicit."""
+
+    model, batch = _training_update_fixture(target_energy=100.0)
+    model.unused_parameter = torch.nn.Parameter(torch.tensor(3.0, dtype=torch.float64))
+    for parameter in model.geometry_encoder.parameters():
+        parameter.requires_grad_(False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    frozen_before = [
+        parameter.detach().clone() for parameter in model.geometry_encoder.parameters()
+    ]
+    unused_before = model.unused_parameter.detach().clone()
+    active_before = model.fitting.layers[4].bias.detach().clone()
+
+    metrics = train_step(model, batch, optimizer, force_weight=0.0)
+
+    assert np.isfinite(metrics["total_loss"])
+    for parameter, before in zip(
+        model.geometry_encoder.parameters(), frozen_before, strict=True
+    ):
+        torch.testing.assert_close(parameter, before)
+    torch.testing.assert_close(model.unused_parameter, unused_before)
+    assert model.unused_parameter.grad is None
+    assert not torch.equal(model.fitting.layers[4].bias, active_before)
+
+
+def test_checked_update_rejects_all_zero_objective_weights() -> None:
+    """An optimizer step with no active objective fails before forward work."""
+
+    model, batch = _training_update_fixture()
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
+    with pytest.raises(ValueError, match="at least one objective weight"):
+        train_step(
+            model,
+            batch,
+            optimizer,
+            energy_weight=0.0,
+            force_weight=0.0,
         )
