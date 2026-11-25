@@ -38,11 +38,8 @@ jobs:
       - name: Ruff
         run: ruff check deepxtb tests
 
-      - name: Run portable core tests
-        # test_backend.py currently contains developer-specific native-library
-        # skip conditions. Until #63's native-test slice removes those paths and
-        # adds explicit markers, only the portable core modules are CI gates.
-        run: pytest tests/test_core.py tests/test_reference_data.py -q
+      - name: Run portable core and fake-backend tests
+        run: pytest tests -m portable -q -rs
 
       - name: Verify installed package import
         run: |

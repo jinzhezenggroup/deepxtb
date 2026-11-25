@@ -24,6 +24,12 @@ include = ["deepxtb*"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+  "portable: exercises the Python core and fake/public adapters without native libraries",
+  "native_cpu: requires the explicitly configured CPU xTBloom research library",
+  "native_cuda: requires the explicitly configured CUDA xTBloom research library",
+  "native_cpu_cuda: requires the CPU xTBloom library and a CUDA-capable PyTorch runtime",
+]
 
 [tool.ruff]
 target-version = "py310"
