@@ -15,7 +15,13 @@ from typing import Callable, Sequence
 
 import numpy as np
 
-from .backend import BackendResult, ElectronicBackend, StructureInput
+from .backend import (
+    BackendResult,
+    ElectronicBackend,
+    StructureInput,
+    _contextualize_scc_error,
+    _require_strict_scc_metadata,
+)
 from .state import ChargeSpinCondition
 from .training import TrainingFrame, save_training_frame
 
@@ -272,7 +278,17 @@ def build_training_frame(
     if not callable(feature_builder):
         raise TypeError("feature_builder must be callable")
     baseline = baseline_backend.singlepoint(structure)
+    _require_strict_scc_metadata(
+        baseline.metadata,
+        member="baseline",
+        consumer="strict SCC dataset construction",
+    )
     reference = reference_backend.singlepoint(structure)
+    _require_strict_scc_metadata(
+        reference.metadata,
+        member="reference",
+        consumer="strict SCC dataset construction",
+    )
     if baseline.forces.shape != reference.forces.shape:
         raise ValueError(
             "baseline and reference forces must have identical shapes; "
@@ -306,15 +322,21 @@ def build_training_frames(
 
     if not structures:
         raise ValueError("structures must contain at least one member")
-    return [
-        build_training_frame(
-            structure,
-            baseline_backend=baseline_backend,
-            reference_backend=reference_backend,
-            feature_builder=feature_builder,
-        )
-        for structure in structures
-    ]
+    frames: list[TrainingFrame] = []
+    for index, structure in enumerate(structures):
+        try:
+            frame = build_training_frame(
+                structure,
+                baseline_backend=baseline_backend,
+                reference_backend=reference_backend,
+                feature_builder=feature_builder,
+            )
+        except Exception as error:
+            raise _contextualize_scc_error(
+                error, f"batch member {index}"
+            ) from error
+        frames.append(frame)
+    return frames
 
 
 def write_training_frames(

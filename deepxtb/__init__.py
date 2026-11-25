@@ -6,7 +6,13 @@ available explicitly as :class:`NativeSCCBridge` and never changes the
 released xTBloom package.
 """
 
-from .backend import BackendResult, SCCBridge, StructureInput, XTBloomBackend
+from .backend import (
+    BackendResult,
+    SCCBridge,
+    SCCValidationError,
+    StructureInput,
+    XTBloomBackend,
+)
 from .bundle import (
     RadialInferenceBundle,
     RadialInferenceConfig,
@@ -93,6 +99,7 @@ __all__ = [
     "NativeLibraryReport",
     "NativeLibrarySelection",
     "PDMDescriptor",
+    "SCCValidationError",
     "NativeSCCBridge",
     "ReferenceDataset",
     "ReferenceFrame",
