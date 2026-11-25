@@ -238,8 +238,11 @@ class TrainingFrame:
     ``energy`` and ``forces`` are expected to be correction labels, normally
     ``reference - xTBloom``.  A feature Jacobian has layout
     ``(derivative_atom, xyz, feature_atom, feature)`` and is optional for each
-    branch.  Supplying only the electronic Jacobian reproduces the frozen
-    projected-density force contraction used by the DeepATB data workflow.
+    branch.  ``descriptor_id`` records the representation used for
+    ``electronic_features``; smooth-trace models require the canonical identity
+    when consuming a precomputed frame. Supplying only the electronic Jacobian
+    reproduces the frozen projected-density force contraction used by the
+    DeepATB data workflow.
     """
 
     atomic_numbers: np.ndarray
@@ -250,6 +253,7 @@ class TrainingFrame:
     forces: np.ndarray | None = None
     geometry_jacobian: np.ndarray | None = None
     electronic_jacobian: np.ndarray | None = None
+    descriptor_id: str | None = None
 
     def __post_init__(self) -> None:
         """Validate one frame without changing its public array contract."""
@@ -281,6 +285,11 @@ class TrainingFrame:
         energy = float(self.energy)
         if not np.isfinite(energy):
             raise ValueError("energy must be finite")
+        descriptor_id = self.descriptor_id
+        if descriptor_id is not None and (
+            not isinstance(descriptor_id, str) or not descriptor_id
+        ):
+            raise ValueError("descriptor_id must be a non-empty string or None")
 
         forces = None
         if self.forces is not None:
@@ -309,6 +318,7 @@ class TrainingFrame:
         object.__setattr__(self, "geometry_features", geometry)
         object.__setattr__(self, "electronic_features", electronic)
         object.__setattr__(self, "energy", energy)
+        object.__setattr__(self, "descriptor_id", descriptor_id)
         object.__setattr__(self, "forces", forces)
         object.__setattr__(self, "geometry_jacobian", geometry_jacobian)
         object.__setattr__(self, "electronic_jacobian", electronic_jacobian)
@@ -327,6 +337,7 @@ class TrainingBatch:
     forces: torch.Tensor | None = None
     geometry_jacobian: torch.Tensor | None = None
     electronic_jacobian: torch.Tensor | None = None
+    descriptor_id: str | None = None
 
     def to(
         self, device: torch.device | str, *, dtype: torch.dtype | None = None
@@ -350,6 +361,7 @@ class TrainingBatch:
             electronic_jacobian=None
             if self.electronic_jacobian is None
             else self.electronic_jacobian.to(device=device, **floating),
+            descriptor_id=self.descriptor_id,
         )
 
 
@@ -364,6 +376,10 @@ def collate_training_frames(frames: Sequence[TrainingFrame]) -> TrainingBatch:
         raise ValueError("all frames must share geometry_dim")
     if any(frame.electronic_features.shape[1] != electronic_dim for frame in frames):
         raise ValueError("all frames must share electronic_dim")
+    descriptor_ids = {frame.descriptor_id for frame in frames}
+    if len(descriptor_ids) != 1:
+        raise ValueError("all frames must share one descriptor_id or all be untagged")
+    descriptor_id = next(iter(descriptor_ids))
     has_forces = frames[0].forces is not None
     if any((frame.forces is not None) != has_forces for frame in frames):
         raise ValueError("either all frames or no frames must provide force labels")
@@ -434,6 +450,7 @@ def collate_training_frames(frames: Sequence[TrainingFrame]) -> TrainingBatch:
         electronic_jacobian=None
         if electronic_jacobian is None
         else torch.from_numpy(electronic_jacobian),
+        descriptor_id=descriptor_id,
     )
 
 
@@ -453,6 +470,8 @@ def save_training_frame(frame: TrainingFrame, path: str | Path) -> None:
         value = getattr(frame, name)
         if value is not None:
             payload[name] = value
+    if frame.descriptor_id is not None:
+        payload["descriptor_id"] = np.asarray(frame.descriptor_id)
     np.savez_compressed(target, **payload)
 
 
@@ -481,6 +500,12 @@ def load_training_frame(path: str | Path) -> TrainingFrame:
             for name in ("forces", "geometry_jacobian", "electronic_jacobian")
             if name in data.files
         }
+        descriptor_id = None
+        if "descriptor_id" in data.files:
+            value = data["descriptor_id"]
+            if value.ndim != 0:
+                raise ValueError("descriptor_id must be a scalar string")
+            descriptor_id = str(value.item())
         return TrainingFrame(
             atomic_numbers=data["atomic_numbers"],
             geometry_features=data["geometry_features"],
@@ -490,6 +515,7 @@ def load_training_frame(path: str | Path) -> TrainingFrame:
                 multiplicity=int(data["multiplicity"]),
             ),
             energy=float(data["energy"]),
+            descriptor_id=descriptor_id,
             **optional,
         )
 
@@ -527,6 +553,7 @@ def predict_energy_force(
         data.atom_types,
         data.condition,
         atom_mask=data.atom_mask,
+        descriptor_id=data.descriptor_id,
     )
     if not needs_force:
         return energy, None
