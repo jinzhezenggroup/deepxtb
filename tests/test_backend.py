@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import os
 import sys
 import threading
 import types
@@ -28,16 +27,8 @@ from deepxtb import (
     scc_train_step,
 )
 
-_NATIVE_LIBRARY = os.environ.get("DEEPXTB_XTBLOOM_LIBRARY")
-_CUDA_LIBRARY = os.environ.get("DEEPXTB_XTBLOOM_CUDA_LIBRARY")
-_NATIVE_LIBRARY_AVAILABLE = (
-    _NATIVE_LIBRARY is not None and Path(_NATIVE_LIBRARY).is_file()
-)
-_CUDA_LIBRARY_AVAILABLE = (
-    _CUDA_LIBRARY is not None and Path(_CUDA_LIBRARY).is_file()
-)
 
-
+@pytest.mark.portable
 def test_xtbloom_public_adapter_maps_charge_spin_and_result(monkeypatch) -> None:
     calls: dict[str, object] = {}
 
@@ -85,11 +76,10 @@ def test_xtbloom_public_adapter_maps_charge_spin_and_result(monkeypatch) -> None
     assert result.metadata["scc_valid"] is True
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_scc_bridge_runs_unrestricted_callback() -> None:
+@pytest.mark.native_cpu
+def test_native_scc_bridge_runs_unrestricted_callback(
+    native_cpu_library: Path,
+) -> None:
     """Exercise the private native callback with charge/spin metadata."""
 
     numbers = np.array([1, 1])
@@ -97,7 +87,7 @@ def test_native_scc_bridge_runs_unrestricted_callback() -> None:
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8)
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="native",
     )
     try:
@@ -125,18 +115,16 @@ def test_native_scc_bridge_runs_unrestricted_callback() -> None:
     assert callback_metadata["shell_angular_momenta"] == [0, 0]
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not _CUDA_LIBRARY_AVAILABLE,
-    reason="CUDA PyTorch or DEEPXTB_XTBLOOM_CUDA_LIBRARY is unavailable",
-)
-def test_cuda_host_staged_callback_keeps_nn_graph() -> None:
+@pytest.mark.native_cuda
+def test_cuda_host_staged_callback_keeps_nn_graph(
+    native_cuda_library: Path,
+) -> None:
     """A CUDA context callback uses host-staged SCC and remains differentiable."""
 
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double().cuda()
     bridge = NativeSCCBridge(
         model,
-        library_path=_CUDA_LIBRARY,
+        library_path=native_cuda_library,
         native_backend="cuda-host-staged",
         force_mode="native",
     )
@@ -163,18 +151,16 @@ def test_cuda_host_staged_callback_keeps_nn_graph() -> None:
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not _CUDA_LIBRARY_AVAILABLE,
-    reason="CUDA PyTorch or DEEPXTB_XTBLOOM_CUDA_LIBRARY is unavailable",
-)
-def test_cuda_device_training_connects_native_parameter_gradient() -> None:
+@pytest.mark.native_cuda
+def test_cuda_device_training_connects_native_parameter_gradient(
+    native_cuda_library: Path,
+) -> None:
     """Device-side SCC returns a PyTorch-connected energy gradient."""
 
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double().cuda()
     bridge = NativeSCCBridge(
         model,
-        library_path=_CUDA_LIBRARY,
+        library_path=native_cuda_library,
         native_backend="cuda-device",
         device_training=True,
         force_mode="native",
@@ -202,11 +188,10 @@ def test_cuda_device_training_connects_native_parameter_gradient() -> None:
 
 
 @pytest.mark.parametrize("multiplicity", [1, 3])
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_force_matches_total_scc_finite_difference(multiplicity: int) -> None:
+@pytest.mark.native_cpu
+def test_native_force_matches_total_scc_finite_difference(
+    multiplicity: int, native_cpu_library: Path
+) -> None:
     """Check the analytic callback force against complete SCC finite differences.
 
     Double precision is intentional: the native callback and the central
@@ -218,7 +203,7 @@ def test_native_force_matches_total_scc_finite_difference(multiplicity: int) -> 
     native_model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     finite_difference_model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     finite_difference_model.load_state_dict(native_model.state_dict())
-    library_path = _NATIVE_LIBRARY
+    library_path = native_cpu_library
     native_bridge = NativeSCCBridge(
         native_model, library_path=library_path, force_mode="native"
     )
@@ -255,18 +240,17 @@ def test_native_force_matches_total_scc_finite_difference(multiplicity: int) -> 
     )
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_deeptab_projection_mode_matches_total_scc_finite_difference() -> None:
+@pytest.mark.native_cpu
+def test_deeptab_projection_mode_matches_total_scc_finite_difference(
+    native_cpu_library: Path,
+) -> None:
     """Validate the fixed 108-function external projection force path."""
 
     torch.manual_seed(20260831)
     native_model = DeepXTBDPA4Model(19, 216, hidden_dim=8).double()
     finite_difference_model = DeepXTBDPA4Model(19, 216, hidden_dim=8).double()
     finite_difference_model.load_state_dict(native_model.state_dict())
-    library_path = _NATIVE_LIBRARY
+    library_path = native_cpu_library
     native_bridge = NativeSCCBridge(
         native_model,
         library_path=library_path,
@@ -309,11 +293,10 @@ def test_deeptab_projection_mode_matches_total_scc_finite_difference() -> None:
     assert native.metadata["callback_metadata"]["projection_orbitals"] == 216
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_bridge_accepts_injected_dpa4_geometry_builder() -> None:
+@pytest.mark.native_cpu
+def test_native_bridge_accepts_injected_dpa4_geometry_builder(
+    native_cpu_library: Path,
+) -> None:
     """A custom differentiable geometry backbone can replace the fallback."""
 
     def geometry_builder(
@@ -324,7 +307,7 @@ def test_native_bridge_accepts_injected_dpa4_geometry_builder() -> None:
     model = DeepXTBDPA4Model(5, 2, hidden_dim=8).double()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         geometry_builder=geometry_builder,
         force_mode="native",
     )
@@ -346,18 +329,17 @@ def test_native_bridge_accepts_injected_dpa4_geometry_builder() -> None:
     assert result.metadata["strict_nn_forces"] is True
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_bridge_end_to_end_scc_energy_reaches_model_parameters() -> None:
+@pytest.mark.native_cpu
+def test_native_bridge_end_to_end_scc_energy_reaches_model_parameters(
+    native_cpu_library: Path,
+) -> None:
     """The converged native SCC scalar must retain a trainable NN graph."""
 
     torch.manual_seed(20260831)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="finite_difference",
     )
     backend = XTBloomBackend(sc_bridge=bridge)
@@ -401,18 +383,17 @@ def test_native_bridge_end_to_end_scc_energy_reaches_model_parameters() -> None:
     )
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_scc_train_step_uses_total_energy_labels() -> None:
+@pytest.mark.native_cpu
+def test_scc_train_step_uses_total_energy_labels(
+    native_cpu_library: Path,
+) -> None:
     """The SCC training helper optimizes high-level total-energy labels."""
 
     torch.manual_seed(20260832)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="native",
     )
     backend = XTBloomBackend(sc_bridge=bridge)
@@ -440,18 +421,17 @@ def test_scc_train_step_uses_total_energy_labels() -> None:
     assert np.isfinite(metrics["total_loss"])
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_scc_batch_step_combines_ragged_member_graphs() -> None:
+@pytest.mark.native_cpu
+def test_scc_batch_step_combines_ragged_member_graphs(
+    native_cpu_library: Path,
+) -> None:
     """Batch SCC losses support different atom counts in one optimizer step."""
 
     torch.manual_seed(20260833)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="native",
     )
     backend = XTBloomBackend(sc_bridge=bridge)
@@ -495,18 +475,17 @@ def test_scc_batch_step_combines_ragged_member_graphs() -> None:
     assert np.isfinite(metrics["force_loss"])
 
 
-@pytest.mark.skipif(
-    not _NATIVE_LIBRARY_AVAILABLE,
-    reason="DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_analytic_scc_force_is_differentiable() -> None:
+@pytest.mark.native_cpu
+def test_native_analytic_scc_force_is_differentiable(
+    native_cpu_library: Path,
+) -> None:
     """Native force derivatives can be used directly in a parameter loss."""
 
     torch.manual_seed(20260834)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="native",
     )
     backend = XTBloomBackend(sc_bridge=bridge)
@@ -542,18 +521,19 @@ def test_native_analytic_scc_force_is_differentiable() -> None:
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _NATIVE_LIBRARY_AVAILABLE,
-    reason="CUDA PyTorch or DEEPXTB_XTBLOOM_LIBRARY is unavailable",
-)
-def test_native_cuda_nn_staging_with_cpu_scc() -> None:
+@pytest.mark.native_cpu_cuda
+def test_native_cuda_nn_staging_with_cpu_scc(
+    native_cpu_library: Path, native_cuda_runtime: bool
+) -> None:
     """CUDA-resident NN parameters can stage through the CPU SCC callback."""
+
+    del native_cuda_runtime
 
     torch.manual_seed(20260835)
     model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double().cuda()
     bridge = NativeSCCBridge(
         model,
-        library_path=_NATIVE_LIBRARY,
+        library_path=native_cpu_library,
         force_mode="native",
     )
     backend = XTBloomBackend(sc_bridge=bridge)
