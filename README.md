@@ -442,3 +442,8 @@ projection_mode="native-shell" and the native-shell-v1 projection identity;
 NativeSCCBridge rejects cuda-device requests instead of switching
 representations silently. This is a CPU reference representation and does not
 claim full DPA4 or CUDA support.
+
+The safe radial inference bundle remains spectrum-only. Its exporter rejects
+smooth-trace models and mismatched projection identities before writing files,
+even when feature widths agree. Smooth configuration is retained by the separate
+training checkpoint; safe smooth-trace inference bundles remain unsupported.

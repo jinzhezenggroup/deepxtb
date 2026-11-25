@@ -14,11 +14,13 @@ import torch
 import deepxtb.native_bridge as native_bridge_module
 from deepxtb import (
     BackendResult,
+    ChargeSpinCondition,
     DeepXTBCalculator,
     DeepXTBDPA4Model,
     DifferentiableSCCBatchResult,
     DifferentiableSCCResult,
     NativeSCCBridge,
+    PDMDescriptorConfig,
     SCCValidationError,
     StructureInput,
     XTBloomBackend,
@@ -622,11 +624,12 @@ def _invoke_retained_energy_callback(
     atom_count: int,
     density_values: tuple[float, ...],
     multiplicity: int = 1,
+    spin_channels: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
     """Invoke one energy callback with a caller-owned reusable density buffer."""
 
     nao = atom_count
-    if len(density_values) != nao * nao:
+    if len(density_values) != spin_channels * nao * nao:
         raise ValueError("density_values must fill the AO density matrix")
     for index in range(len(density_buffer)):
         density_buffer[index] = 0.0
@@ -663,7 +666,7 @@ def _invoke_retained_energy_callback(
         ctypes.c_void_p(),
         0,
         native_bridge_module._PHASE_ENERGY,
-        1,
+        spin_channels,
         atom_count,
         nao,
         numbers,
@@ -687,7 +690,7 @@ def _invoke_retained_energy_callback(
         0.0,
         multiplicity - 1,
         ctypes.cast(density_buffer, ctypes.POINTER(ctypes.c_double)),
-        nao * nao,
+        spin_channels * nao * nao,
         overlap,
         nao * nao,
         None,
@@ -1531,3 +1534,65 @@ def test_zero_force_weight_skips_scc_force_requests() -> None:
     assert bridge.requests == [False, False]
     assert single_metrics["force_loss"] == 0.0
     assert batch_metrics["force_loss"] == 0.0
+
+
+@pytest.mark.parametrize("spin_channels", [1, 2])
+def test_smooth_cpu_callback_preserves_density_convention(spin_channels: int) -> None:
+    """A nonzero Python callback matches direct smooth energy and AO derivatives."""
+
+    torch.manual_seed(66)
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", charge_orders=(1, 2), spin_orders=(1, 2)
+    )
+    model = DeepXTBDPA4Model(5, 4, hidden_dim=4, descriptor_config=config).double()
+    bridge = _new_callback_test_bridge(model)
+    values = (
+        (0.8, 0.1, 0.1, 0.6)
+        if spin_channels == 1
+        else (0.5, 0.08, 0.08, 0.35, 0.3, 0.02, 0.02, 0.25)
+    )
+    density_buffer = (ctypes.c_double * len(values))(*values)
+    multiplicity = 1 if spin_channels == 1 else 3
+    try:
+        state, energy, numeric_energy = _invoke_retained_energy_callback(
+            bridge,
+            density_buffer,
+            atom_count=2,
+            density_values=values,
+            multiplicity=multiplicity,
+            spin_channels=spin_channels,
+        )
+        numbers = torch.tensor([[1, 1]])
+        positions = torch.tensor(
+            [[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]], dtype=torch.float64
+        )
+        charge = state.detach().sum(dim=1)
+        spin = (
+            state.detach()[:, 0] - state.detach()[:, 1]
+            if spin_channels == 2
+            else torch.zeros_like(charge)
+        )
+        direct = model.correction_from_density(
+            radial_geometry_features(numbers, positions, n_radial=2),
+            numbers,
+            ChargeSpinCondition(multiplicity=multiplicity),
+            charge,
+            [torch.eye(2, dtype=torch.float64).reshape(2, 2, 1)],
+            spin,
+        )
+        assert abs(numeric_energy) > 1.0e-12
+        torch.testing.assert_close(energy, direct.energy[0])
+        assert numeric_energy == pytest.approx(float(direct.energy[0]))
+        (state_gradient,) = torch.autograd.grad(energy, state)
+        if spin_channels == 1:
+            torch.testing.assert_close(state_gradient[:, 0], direct.potential_charge)
+        else:
+            torch.testing.assert_close(state_gradient[:, 0], direct.potential_alpha)
+            torch.testing.assert_close(state_gradient[:, 1], direct.potential_beta)
+        metadata = bridge._last_callback_metadata["descriptor"]
+        assert metadata["descriptor_id"] == "pdm-smooth-trace-v1"
+        assert metadata["projection_id"] == "native-shell-v1"
+        assert metadata["shell_sizes"] == [1]
+        assert metadata["output_width"] == 4
+    finally:
+        bridge.close()

@@ -280,6 +280,39 @@ def test_model_potential_matches_symmetric_density_directional_derivative() -> N
         for gradient in parameter_gradients
     )
 
+    parameter, gradient = next(
+        (parameter, gradient)
+        for parameter, gradient in zip(
+            model.parameters(), parameter_gradients, strict=True
+        )
+        if gradient is not None and gradient.norm() > 0
+    )
+    direction = gradient.detach() / gradient.detach().norm()
+    expected = (gradient * direction).sum()
+    original = parameter.detach().clone()
+    try:
+        for step in (1.0e-4, 3.0e-5, 1.0e-5):
+            values = []
+            for sign in (1.0, -1.0):
+                with torch.no_grad():
+                    parameter.copy_(original + sign * step * direction)
+                shifted = model.correction_from_density(
+                    geometry,
+                    atom_types,
+                    ChargeSpinCondition(),
+                    density,
+                    [overlap],
+                    torch.zeros_like(spin),
+                )
+                values.append(shifted.potential_charge.square().sum())
+            finite_difference = (values[0] - values[1]) / (2.0 * step)
+            torch.testing.assert_close(
+                finite_difference, expected, atol=1.0e-9, rtol=1.0e-4
+            )
+    finally:
+        with torch.no_grad():
+            parameter.copy_(original)
+
 
 def test_precomputed_features_carry_descriptor_identity(tmp_path) -> None:
     config = PDMDescriptorConfig(
@@ -330,3 +363,33 @@ def test_precomputed_features_carry_descriptor_identity(tmp_path) -> None:
     path = tmp_path / "smooth-frame.npz"
     save_training_frame(frame, path)
     assert load_training_frame(path).descriptor_id == "pdm-smooth-trace-v1"
+
+
+@pytest.mark.parametrize("fixture_kind", ["repeated", "near_repeated", "rank_deficient"])
+def test_smooth_zero_spin_second_derivatives_at_degeneracy(fixture_kind: str) -> None:
+    """Zero-spin first/mixed derivatives remain accurate at spectral crossings."""
+
+    density = torch.diag(torch.tensor([0.4, 0.4, 0.2], dtype=torch.float64))[None]
+    if fixture_kind == "near_repeated":
+        density[0, 1, 1] += 1.0e-12
+    overlap = torch.eye(3, dtype=torch.float64)[:, None, :]
+    if fixture_kind == "rank_deficient":
+        overlap = torch.zeros((3, 1, 3), dtype=torch.float64)
+        overlap[0, 0, :2] = 1.0
+    density.requires_grad_(True)
+    spin = torch.zeros_like(density, requires_grad=True)
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", scale=2.0, charge_orders=(1, 2), spin_orders=(1, 2)
+    )
+
+    def features(charge, spin_density):
+        return make_charge_spin_descriptor(
+            charge, [overlap], spin_density, config=config
+        ).fused
+
+    assert torch.autograd.gradcheck(
+        features, (density, spin), eps=1.0e-6, atol=1.0e-6, rtol=1.0e-5
+    )
+    assert torch.autograd.gradgradcheck(
+        features, (density, spin), eps=1.0e-5, atol=1.0e-5, rtol=1.0e-4
+    )
