@@ -8,6 +8,8 @@ body:
       value: |
         Search existing roadmap and implementation issues first. Prefer extending an existing scoped issue when it already owns the behavior. One issue may be delivered through multiple reviewable PR slices.
 
+        Follow the [issue-filing and label-color conventions](https://github.com/jinzhezenggroup/deepxtb/blob/main/CONTRIBUTING.md#filing-issues-and-label-colors). Reuse existing labels when you have permission; a maintainer can apply them during triage.
+
   - type: textarea
     id: outcome
     attributes:

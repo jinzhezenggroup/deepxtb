@@ -19,6 +19,49 @@ reproduce, and distinguish from unvalidated scientific claims.
 8. Merge only when the PR's own claims are supported. Leave the parent issue
    open when acceptance criteria remain.
 
+## Filing issues and label colors
+
+Search existing issues before filing a new one, then use the appropriate bug or
+feature/research-task form. Reuse existing labels rather than creating synonyms.
+During triage, choose one applicable `kind:*`, `priority:*`, and `effort:*` label,
+plus the relevant `area:*` labels when they fit the issue. Use `tracking` for a
+parent roadmap/tracker. Reporters without label permissions can still file an
+issue; a maintainer can apply the labels during triage.
+
+Label names and colors are separate GitHub settings: names such as `kind:bug`
+do not automatically acquire a meaningful color. Use this palette for the
+custom issue labels (hex values omit the leading `#`):
+
+| Label | Color | Meaning |
+| --- | --- | --- |
+| `priority:high` | `b60205` | High priority; red |
+| `priority:medium` | `fbca04` | Medium priority; yellow |
+| `kind:bug` | `d73a4a` | Defect; red |
+| `kind:feature` | `2da44e` | New capability; green |
+| `kind:task` | `0075ca` | Repository, tooling, or research task; blue |
+| `area:backend` | `1d76db` | Backend integration; blue |
+| `area:data` | `006b75` | Data and reference sets; teal |
+| `area:inference` | `5319e7` | Prediction and evaluation; purple |
+| `area:model` | `7057ff` | Models and representations; violet |
+| `area:training` | `0052cc` | Training and gradients; blue |
+| `area:validation` | `008672` | Tests and scientific validation; teal |
+| `effort:small` | `c2e0c6` | Small estimated effort; pale green |
+| `effort:medium` | `fef2c0` | Medium estimated effort; pale yellow |
+| `tracking` | `d876e3` | Parent roadmap/tracker; pink-purple |
+
+When creating a missing label, explicitly choose a color that fits its meaning
+and add its name/color to this table. Do not leave new semantic labels at the
+default gray `ededed`. Reuse the family convention: red/yellow for priority,
+red/green/blue for kind, distinct cool colors for areas, pale colors for effort,
+and pink-purple for tracking. Keep descriptive names so color is not the only
+way to recognize a label's meaning.
+
+To update a color, open the repository's **Issues -> Labels**, select **Edit**
+beside the existing label, enter the documented hex value, and save. The change
+applies to every issue and PR using that label; do not recreate the label or
+reassign issues just to change its color. GitHub's built-in labels keep their
+existing colors.
+
 ## Branches and commits
 
 Use a dedicated branch for each issue or PR slice. Keep commits focused and use

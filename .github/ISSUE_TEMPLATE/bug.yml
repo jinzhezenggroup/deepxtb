@@ -8,6 +8,8 @@ body:
       value: |
         Search existing issues before filing a new one. DeepXTB is research software: distinguish observed behavior from scientific claims, and report unavailable validation as `NOT RUN` or `UNAVAILABLE` rather than guessing.
 
+        Follow the [issue-filing and label-color conventions](https://github.com/jinzhezenggroup/deepxtb/blob/main/CONTRIBUTING.md#filing-issues-and-label-colors). Reuse existing labels when you have permission; a maintainer can apply them during triage.
+
   - type: textarea
     id: problem
     attributes:
