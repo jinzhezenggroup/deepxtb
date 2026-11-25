@@ -43,6 +43,7 @@ class FeatureSet:
     electronic_features: np.ndarray
     geometry_jacobian: np.ndarray | None = None
     electronic_jacobian: np.ndarray | None = None
+    descriptor_id: str | None = None
 
     def __post_init__(self) -> None:
         """Validate feature and optional coordinate-Jacobian dimensions."""
@@ -75,10 +76,16 @@ class FeatureSet:
         electronic_jacobian = validate_jacobian(
             self.electronic_jacobian, electronic.shape[1], "electronic_jacobian"
         )
+        descriptor_id = self.descriptor_id
+        if descriptor_id is not None and (
+            not isinstance(descriptor_id, str) or not descriptor_id
+        ):
+            raise ValueError("descriptor_id must be a non-empty string or None")
         object.__setattr__(self, "geometry_features", geometry)
         object.__setattr__(self, "electronic_features", electronic)
         object.__setattr__(self, "geometry_jacobian", geometry_jacobian)
         object.__setattr__(self, "electronic_jacobian", electronic_jacobian)
+        object.__setattr__(self, "descriptor_id", descriptor_id)
 
 
 FeatureBuilder = Callable[[StructureInput, BackendResult], FeatureSet]
@@ -308,6 +315,7 @@ def build_training_frame(
         forces=reference.forces - baseline.forces,
         geometry_jacobian=features.geometry_jacobian,
         electronic_jacobian=features.electronic_jacobian,
+        descriptor_id=features.descriptor_id,
     )
 
 

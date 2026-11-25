@@ -642,6 +642,10 @@ def save_radial_inference_bundle(
         raise TypeError("model must be a DeepXTBDPA4Model")
     if not isinstance(config, RadialInferenceConfig):
         raise TypeError("config must be a RadialInferenceConfig")
+    if model.descriptor_config.descriptor_id != config.descriptor_id:
+        raise ValueError("model descriptor_id does not match the bundle configuration")
+    if model.descriptor_config.projection_id != config.projection_id:
+        raise ValueError("model projection_id does not match the bundle configuration")
     if model.geometry_dim != radial_feature_dim(config.n_radial):
         raise ValueError(
             "model.geometry_dim does not match the configured radial feature width"

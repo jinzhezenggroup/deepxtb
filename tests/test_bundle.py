@@ -13,6 +13,7 @@ import torch
 from deepxtb import (
     ChargeSpinCondition,
     DeepXTBDPA4Model,
+    PDMDescriptorConfig,
     RadialInferenceConfig,
     load_radial_inference_bundle,
     radial_feature_dim,
@@ -369,3 +370,32 @@ def test_radial_bundle_save_rejects_projection_width_mismatch(tmp_path) -> None:
     ).double()
     with pytest.raises(ValueError, match="native-shell projection"):
         save_radial_inference_bundle(model, tmp_path / "bad", config=_config())
+
+
+@pytest.mark.parametrize("representation", ["smooth", "other_projection"])
+def test_radial_bundle_rejects_model_representation_mismatch(
+    tmp_path, representation: str
+) -> None:
+    """Equal feature widths cannot make incompatible representations portable."""
+
+    config = _config(shell_sizes=(2,))
+    descriptor_config = PDMDescriptorConfig(
+        mode="smooth_trace" if representation == "smooth" else "spectrum",
+        projection_id=(
+            "other-projection-v1"
+            if representation == "other_projection"
+            else "native-shell-v1"
+        ),
+        charge_orders=(1, 2),
+        spin_orders=(1, 2),
+    )
+    model = DeepXTBDPA4Model(
+        radial_feature_dim(config.n_radial),
+        config.electronic_dim,
+        hidden_dim=4,
+        descriptor_config=descriptor_config,
+    ).double()
+    target = tmp_path / "mismatched-bundle"
+    with pytest.raises(ValueError, match="descriptor|projection"):
+        save_radial_inference_bundle(model, target, config=config)
+    assert not target.exists()
