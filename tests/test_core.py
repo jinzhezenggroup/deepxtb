@@ -520,6 +520,9 @@ def test_dataset_builder_rejects_diagnostic_scc_result() -> None:
             baseline_backend=DiagnosticBackend(),
             reference_backend=DiagnosticBackend(),
             feature_builder=lambda *_: None,
+        )
+
+
 def _training_update_fixture(
     *, target_energy: float = 1.0
 ) -> tuple[DeepXTBDPA4Model, TrainingBatch]:
