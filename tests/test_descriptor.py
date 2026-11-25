@@ -365,7 +365,9 @@ def test_precomputed_features_carry_descriptor_identity(tmp_path) -> None:
     assert load_training_frame(path).descriptor_id == "pdm-smooth-trace-v1"
 
 
-@pytest.mark.parametrize("fixture_kind", ["repeated", "near_repeated", "rank_deficient"])
+@pytest.mark.parametrize(
+    "fixture_kind", ["repeated", "near_repeated", "rank_deficient"]
+)
 def test_smooth_zero_spin_second_derivatives_at_degeneracy(fixture_kind: str) -> None:
     """Zero-spin first/mixed derivatives remain accurate at spectral crossings."""
 

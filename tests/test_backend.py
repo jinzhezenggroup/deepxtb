@@ -1582,7 +1582,7 @@ def test_smooth_cpu_callback_preserves_density_convention(spin_channels: int) ->
         )
         assert abs(numeric_energy) > 1.0e-12
         torch.testing.assert_close(energy, direct.energy[0])
-        assert numeric_energy == pytest.approx(float(direct.energy[0]))
+        assert numeric_energy == pytest.approx(float(direct.energy[0].detach()))
         (state_gradient,) = torch.autograd.grad(energy, state)
         if spin_channels == 1:
             torch.testing.assert_close(state_gradient[:, 0], direct.potential_charge)
