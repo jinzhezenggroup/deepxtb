@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 import numpy as np
 import torch
 
+from .backend import SCCValidationError, _require_strict_scc_metadata
 from .implicit import implicit_adjoint_gradients
 from .model import DeepXTBDPA4Model
 from .state import ChargeSpinCondition, validate_electronic_state
@@ -35,6 +36,36 @@ def _finite_array(value: object, *, dtype: np.dtype, name: str) -> np.ndarray:
     if not np.isfinite(array).all():
         raise ValueError(f"{name} must be finite")
     return array
+
+
+def _require_strict_scc_result(result: object) -> None:
+    """Reject diagnostic-only SCC results at every training boundary."""
+
+    metadata = getattr(result, "metadata", None)
+    if isinstance(metadata, dict):
+        entries = [(None, metadata)]
+    elif isinstance(metadata, list):
+        entries = []
+        for index, item in enumerate(metadata):
+            if not isinstance(item, dict):
+                raise SCCValidationError(
+                    "strict SCC training cannot consume malformed metadata "
+                    f"for batch member {index}",
+                    member=f"batch member {index}",
+                )
+            entries.append((index, item))
+    else:
+        return
+    for index, entry in entries:
+        if index is None:
+            member = str(entry.get("member", "member 0"))
+        else:
+            member = f"batch member {index}"
+            if entry.get("member") is not None:
+                member = f"{member} ({entry['member']})"
+        _require_strict_scc_metadata(
+            entry, member=member, consumer="strict SCC training"
+        )
 
 
 @dataclass(frozen=True)
@@ -487,6 +518,7 @@ def scc_train_step(
         backend=backend,
         request_forces=target_force_array is not None,
     )
+    _require_strict_scc_result(result)
     target_energy_tensor = torch.as_tensor(
         float(target_energy), device=result.energy.device, dtype=result.energy.dtype
     )
@@ -582,6 +614,7 @@ def scc_train_batch_step(
         backend=backend,
         request_forces=target_force_arrays is not None,
     )
+    _require_strict_scc_result(result)
     target_energy = target_energy_tensor.to(
         device=result.energies.device, dtype=result.energies.dtype
     )
@@ -663,6 +696,7 @@ def scc_train_step_implicit(
         backend=backend,
         request_forces=False,
     )
+    _require_strict_scc_result(result)
     if result.state is None:
         raise RuntimeError(
             "the SCC bridge did not expose a differentiable converged state; "

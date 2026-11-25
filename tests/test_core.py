@@ -10,6 +10,7 @@ from deepxtb import (
     DeepXTBCalculator,
     DeepXTBDPA4Model,
     FeatureSet,
+    SCCValidationError,
     StructureInput,
     ToyBackend,
     TrainingFrame,
@@ -482,3 +483,33 @@ def test_dataset_builder_writes_reference_minus_baseline_frames(tmp_path) -> Non
     )
     assert len(paths) == 1 and paths[0].name == "frame-000000.npz"
     assert paths[0].is_file()
+
+
+def test_dataset_builder_rejects_diagnostic_scc_result() -> None:
+    class DiagnosticBackend:
+        def singlepoint(self, structure: StructureInput) -> BackendResult:
+            return BackendResult(
+                energy=-1.0,
+                forces=np.zeros_like(structure.positions),
+                metadata={
+                    "scc_validation": "diagnostic-only",
+                    "scc_valid": False,
+                    "scc_iterations": 12,
+                    "scc_max_iterations": 12,
+                    "charge_tolerance": 2.0e-6,
+                    "energy_tolerance": 3.0e-8,
+                    "scc_validation_error": "scc_converged=False",
+                },
+            )
+
+    structure = StructureInput(
+        np.array([1, 1]),
+        np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
+    )
+    with pytest.raises(SCCValidationError, match="baseline"):
+        build_training_frame(
+            structure,
+            baseline_backend=DiagnosticBackend(),
+            reference_backend=DiagnosticBackend(),
+            feature_builder=lambda *_: None,
+        )
