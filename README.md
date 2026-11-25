@@ -204,6 +204,10 @@ CP-SCF，缺少该 seam 时会显式报错。
 `self_consistent_torch` 返回的 `state` 是最终 callback 密度的可微 leaf；后端若能
 提供同形状的 `residual_fn(state)`，可以直接写：
 
+为保证这个 leaf 在下一次 native solve 或 `bridge.close()` 后仍可用，bridge 在保留
+energy graph 时会把 native density buffer 复制到自有存储；不保留图的短生命周期
+callback 不做这份快照。ragged batch 的每个 `state` 都独立拥有自己的密度快照。
+
 ```python
 from deepxtb import scc_train_step_implicit
 

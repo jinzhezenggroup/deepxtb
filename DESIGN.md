@@ -165,6 +165,10 @@ E_surrogate = E_native + E_NN - stop_gradient(E_NN)
 PyTorch 运算。预计算 `TrainingFrame`/`train_step` 仍可用于初始化模型，但不再
 是最终 SCC 训练方案。
 
+为保证返回的 `state` 可跨越后续 native solve 和 `bridge.close()` 使用，energy
+graph 保留期间会先复制 native callback 的密度缓冲区；ragged batch 的每个成员
+保留独立快照。短生命周期的非保图 callback 仍避免这份额外复制。
+
 当请求力标签时，第一版对每个坐标的完整校正 SCC 能量做中心差分（每个结构
 额外 `6 * natom` 次 native SCC），再把这些位移计算的 NN 图组合成可反传的力。
 因此力损失也会更新 NN 参数，并包含 SCC 密度响应；代价是计算昂贵。后续生产版
