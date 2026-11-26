@@ -414,6 +414,10 @@ metadata, per-frame metadata, and per-frame source-unit mappings are validated
 before any NPZ file is written, so an invalid manifest cannot leave a partial
 dataset behind.
 
+The [frozen SPICE monomer subset](reference_sets/spice_des_monomers_v1/README.md)
+provides real total energies and forces with fixed molecule groups for training,
+validation, and test. The offline importer generates a DATA01 manifest from the
+versioned, checksum-verified source records.
 
 ## Smooth charge-spin reference
 

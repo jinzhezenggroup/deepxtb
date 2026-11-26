@@ -1,0 +1,92 @@
+{
+  "subset_id": "spice-des-monomers-xtb-pipeline-v1",
+  "source": "SPICE via MolSSI ML QCArchive",
+  "source_version": "SPICE DES Monomers Single Points Dataset v1.1",
+  "dataset_id": 340,
+  "archive_url": "https://ml.qcarchive.molssi.org",
+  "specification_name": "spec_4",
+  "specification": {
+    "driver": "gradient",
+    "basis": "def2-tzvppd",
+    "protocols": {
+      "wavefunction": "orbitals_and_eigenvalues"
+    },
+    "method": "wb97m-d3bj",
+    "program": "psi4",
+    "keywords": {
+      "maxiter": 200,
+      "wcombine": false,
+      "scf_properties": [
+        "dipole",
+        "quadrupole",
+        "wiberg_lowdin_indices",
+        "mayer_indices",
+        "mbis_charges"
+      ]
+    }
+  },
+  "compute_provenance": {
+    "creator": "Psi4",
+    "version": "1.4.1",
+    "routine": "psi4.schema_runner.run_qcschema",
+    "qcengine_version": "v0.20.1"
+  },
+  "data_license": "CC0-1.0",
+  "publication_doi": "10.1038/s41597-022-01882-6",
+  "release_doi": "10.5281/zenodo.10975225",
+  "source_repository_revision": "f14beb39133f25b19eb3df16cc377abd61b9ae90",
+  "retrieved": "2026-11-26",
+  "source_units": {
+    "positions": "bohr",
+    "energy": "hartree",
+    "gradient": "hartree/bohr"
+  },
+  "raw_response_sha256": {
+    "dataset.json": "8a044c544ce12aa5ef8ba8a3ec7af2df05fb0ef874116eb3de26d82b4b31dbf4",
+    "entries.json": "aa11d5dfae1909095afcf18f551f161ce23a1c6ac9fcf2d7b17e57f346660220",
+    "records-map.json": "a32c1a4e0412a2d1e9b59a52a3ff504d61988252a8886398208d0f1db6ff09f7",
+    "singlepoints.json": "24c8d01c2877e0be3a62feb1c95ca0309357344fd56145037926c9e91e34b17b",
+    "specifications.json": "50ba10b7d2f555198b2bda48b540597b16c1695355aa489b7ed5101a36137bda"
+  },
+  "records_sha256": "ad3eadb9a1ee61459172b0cfd6a8d103d86df5d82ebdc70a5a60b43032ae89d4",
+  "splits": {
+    "train": [
+      "c-0",
+      "c-12",
+      "c-25",
+      "c-37",
+      "co-0",
+      "co-12",
+      "co-25",
+      "co-37",
+      "cn-0",
+      "cn-12",
+      "cn-25",
+      "cn-37",
+      "cc(=o)n-0",
+      "cc(=o)n-12",
+      "cc(=o)n-25",
+      "cc(=o)n-37"
+    ],
+    "validation": [
+      "o-0",
+      "o-12",
+      "o-25",
+      "o-37",
+      "c=c-0",
+      "c=c-12",
+      "c=c-25",
+      "c=c-37"
+    ],
+    "test": [
+      "cco-0",
+      "cco-12",
+      "cco-25",
+      "cco-37",
+      "cc#n-0",
+      "cc#n-12",
+      "cc#n-25",
+      "cc#n-37"
+    ]
+  }
+}
