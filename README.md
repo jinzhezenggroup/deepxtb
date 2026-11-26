@@ -268,21 +268,8 @@ The doctor is a preflight check. A usable symbol set does not by itself count
 as native SCC or numerical validation; those checks still require the pinned
 published xTBloom build and the requested runtime.
 
-隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
-
-```bash
-cmake -S $XTBLOOM_DEEPXTB_ROOT \
-  -B $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared \
-  -DBUILD_SHARED_LIBS=ON \
-  -DXTBLOOM_ENABLE_CUDA=OFF \
-  -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
-  -DXTBLOOM_BUILD_TESTS=OFF \
-  -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=ON \
-  -DXTBLOOM_CPU_LINALG_LIBRARY=$XTBLOOM_CPU_LINALG_LIBRARY
-cmake --build $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared -j2
-$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_callback_smoke
-$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_projection_basis_smoke
-```
+从干净检出构建 CPU 依赖，并验证同库的 GFN2-xTB 零修正能量，见
+[CPU reference build and acceptance](docs/native-cpu-reference.md)。
 
 本地检查：
 

@@ -1440,6 +1440,26 @@ class NativeSCCBridge(SCCBridge):
                 diagnostic_only=True,
             )
 
+    def baseline_energy(self, structure: StructureInput) -> float:
+        """Return the uncorrected zero-temperature CPU GFN2 energy in Hartree.
+
+        The bridge uses its own loaded library, context and SCC settings, with
+        the correction callback disabled. Failed or unconverged SCC raises
+        ``SCCValidationError``. Geometry is in bohr, as for corrected SCC.
+        """
+        if self.native_backend != "cpu" or self.electronic_temperature != 0.0:
+            raise ValueError("baseline_energy requires zero-temperature CPU SCC")
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be a StructureInput")
+        with self._lock:
+            baseline = self._compute_native_checked(
+                "baseline SCC solve",
+                structure,
+                callback_enabled=False,
+                request_forces=False,
+            )
+        return baseline.energy
+
     def self_consistent(
         self,
         structure: StructureInput,
