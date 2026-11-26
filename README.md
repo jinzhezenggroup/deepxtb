@@ -510,6 +510,55 @@ outside its supported reconstruction contract. Force supervision supplies its
 derivative settings explicitly through the training config; the saved bundle
 does not serialize an optimizer or imply analytic force-loss derivatives.
 
+## Saved-model prediction and offline energy evaluation
+
+The energy commands consume a safe radial CPU inference bundle and an explicit
+compatible native library. They support the declared bundle element/state domain
+at zero electronic temperature, nonperiodic GFN2, and the saved descriptor and
+projection convention. Native SCC callbacks still need local density autodiff
+during prediction; wrapping them in `torch.no_grad()` is unsupported.
+
+After the energy trainer has written `outputs/energy-run/best` and its separate
+`initial_calibration.json`, run the following in the locked environment. Each
+`python -m` invocation starts a separate process:
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
+  --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/energy-run
+uv run --locked python -m deepxtb.predict_cli \
+  --bundle outputs/energy-run/best --manifest outputs/spice-des-v1/manifest.json \
+  --partition test --calibration outputs/energy-run/initial_calibration.json \
+  --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/test-predictions.jsonl
+uv run --locked python -m deepxtb.eval_cli \
+  --manifest outputs/spice-des-v1/manifest.json --partition test \
+  --predictions outputs/test-predictions.jsonl --output outputs/test-report.json
+```
+
+Frozen splits come from manifest metadata (or an explicit `--splits` JSON file).
+Prediction also accepts an unlabeled DATA01 manifest with `--partition all` and
+no calibration argument. It never fabricates labels or fits offsets. The three
+reported routes are the same-library uncorrected xTB baseline, that baseline
+plus the **initial training-only** offset table, and the learned SCC model.
+A missing calibration is recorded as unfitted, and its baseline equals raw xTB.
+The model's final learned element constants never replace the initial table.
+
+Every requested ID receives a JSONL record containing model/data/split/library
+and settings hashes, units, SCC status/iterations and route-specific failure
+reasons. Model/settings/library incompatibilities fail before computation;
+individual SCC failures remain in the output and cause a nonzero CLI exit.
+The offline evaluator performs no native computation. It rejects duplicate or
+unknown IDs, mismatched data identities and invalid successful SCC records;
+missing predictions remain explicit coverage losses. Total and per-atom energy
+MAE/RMSE are conditional on successful labeled frames, with common-success
+comparisons reported separately when route failure sets differ. Unlabeled
+frames contribute to coverage and have no error metrics. Output files refuse
+overwrite.
+
+This interface is energy-only. Force prediction, DPA4, CUDA deployment and
+broad accuracy or novelty claims remain outside its validated scope. The small
+SPICE held-out split is a pipeline check; negative outcomes are retained.
+
 ## Configuration-driven CPU energy training
 
 The experimental radial/smooth reference has one training command with an
