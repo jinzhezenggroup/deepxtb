@@ -31,6 +31,7 @@ from .dataset import (
 )
 from .descriptor import PDMDescriptor, PDMDescriptorConfig, make_charge_spin_descriptor
 from .force import compute_frozen_correction_force
+from .frozen_baseline import FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
 from .implicit import ImplicitAdjointResult, implicit_adjoint_gradients
 from .model import CorrectionResult, DeepXTBDPA4Model
@@ -91,6 +92,7 @@ __all__ = [
     "DeepXTBDPA4Model",
     "DeepXTBResult",
     "FeatureSet",
+    "FrozenBaselineSnapshot",
     "HARTREE_PER_EV",
     "ImplicitAdjointResult",
     "NATIVE_ABI_VERSION",

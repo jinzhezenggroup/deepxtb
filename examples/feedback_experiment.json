@@ -1,0 +1,10 @@
+{
+  "format": "deepxtb.feedback_experiment",
+  "version": 1,
+  "training_config": "spice_energy_cpu.json",
+  "scientific_protocol": "feedback_protocol.json",
+  "seeds": [20261126, 20261127, 20261128],
+  "bootstrap_seed": 918273,
+  "bootstrap_replicates": 2000,
+  "prior_information": "Earlier two-epoch SPICE pipeline smoke errors were observed before this protocol. No route, seed, hyperparameter or split was selected using held-out improvements. This tiny artifact checks the experiment pipeline and cannot resolve a general feedback effect."
+}
