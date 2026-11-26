@@ -158,12 +158,20 @@ class ComparatorBridge:
                 backend=native_backend,
                 request_forces=False,
             )
-        return self.native.frozen_baseline_torch(
+        before = self.cost["native_scc_solves"]
+        result = self.native.frozen_baseline_torch(
             structure,
             correction_model=correction_model,
             backend=native_backend,
             snapshot=self._snapshot(structure),
         )
+        # The wrapper obtains a missing snapshot before passing it to native.
+        # Include that work when the trainer records this result's solve cost.
+        captured = self.cost["native_scc_solves"] - before
+        result.metadata.update(
+            baseline_scc_solves=captured, total_scc_solves=captured,
+        )
+        return result
 
     def self_consistent_torch_batch(self, structures, **kwargs):
         # Reuse strict ragged combination without changing the trainer.
