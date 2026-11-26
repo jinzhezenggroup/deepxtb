@@ -168,7 +168,8 @@ def test_native_stationary_parameter_directions(native_cpu_library: Path, tolera
         gradients = torch.autograd.grad(result.energy, parameters)
         offset = 0
         for name, branch in zip(
-            ["electronic_encoder", "fitting", "geometry_encoder"], branches, strict=True,
+            ["electronic_encoder", "fitting", "geometry_encoder"],
+            branches, strict=True,
         ):
             params = list(branch.parameters())
             grads = gradients[offset:offset + len(params)]
