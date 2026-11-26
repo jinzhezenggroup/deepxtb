@@ -61,3 +61,7 @@ bundle, manifest, descriptor, ownership, and training regressions, so adding a
 new Python-only test module does not silently remove it from the CI gate.
 Tests that need native support must declare the appropriate native marker and
 use the capability fixture.
+
+A reproducible positive/negative gate sequence, pinned supported-library
+identity, and the recorded CPU acceptance results are in
+[Portable and native CPU test acceptance](../docs/native-test-acceptance.md).
