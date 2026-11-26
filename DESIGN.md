@@ -16,29 +16,15 @@ E(R,D;Q,M)=E_{\mathrm{xTBloom}}(R,D;Q,M)+E_{\mathrm{NN}}(R,D;Q,M)+E_{\mathrm{ele
 
 已实现 Python 数学核心：电荷/多重度校验、charge/spin 投影密度描述符、
 DPA4-inspired fitting head、`dE/dD` 及 alpha/beta AO 势转换、冻结密度力收缩，
-以及可微的径向参考几何特征和无依赖 toy 基线。隔离 xTBloom worktree 已接入并验证第一版 CPU native SCC callback：
-每轮 eigensolve 前注入 alpha/beta NN AO 势，eigensolve 后加入变分 NN 能量，
-并在原生 stationary force 组合后提供独立 force callback；unrestricted 两通道
-及 shell metadata smoke test 已通过。研究用
-`deepxtb.native_bridge.NativeSCCBridge` 进一步通过 ctypes 调用隔离 shared
-library，在 callback 中使用坐标、原子序数、电荷、自旋和 `orbital_to_atom`
-构造可微 PyTorch 修正，并按 native shell offsets/angular momenta 保留 shell-major
-AO 顺序；bridge 还使用 xTBloom 导出的完整 AO overlap 坐标导数，解析收缩
-显式 geometry/projection force。固定 DeepATB 108 projection 的 native
-cross-overlap 与坐标导数已经接入隔离 xTBloom；native C++/CUDA device
-evaluator 也已接入固定拓扑 SCC graph，可在不进入 Python callback 的情况下计算
-几何/电子/条件/fitting MLP、NN 势和能量，并在 energy objective 上返回扁平参数
-梯度。device-side 解析力已经接入：NN 的 dE/dS 作为 H0/Pulay overlap seed
-进入既有 integral reverse，几何特征的显式 dE/dR 在同一 device force graph
-中累加；推理路径不做坐标有限差分。force objective 的 dF/dtheta 仍通过完整
-SCC 能量中心差分 fallback 保留每个 stencil 的 native 参数梯度，后续可用
-mixed reverse kernel 替换。因此公开的 `mode="sc"` 在没有显式 `SCCBridge`
-时仍会明确报错，不返回冻结密度近似。
+以及可微的径向参考几何特征和无依赖 toy 基线。`NativeSCCBridge` 通过 ctypes
+调用 xTBloom 的研究 ABI。CPU 回调在 eigensolve 前注入 alpha/beta AO 势，
+在 eigensolve 后加入变分 NN 能量，并通过独立 force callback 加入显式几何
+和 overlap 投影导数。回调按 native shell offsets 与 angular momenta 保留
+shell-major AO 顺序。公开的 `mode="sc"` 要求显式 `SCCBridge`。
 
-当前隔离 native 版本另有自动回归测试，对 singlet 和 triplet H₂ 比较
-`force_mode="native"` 与完整校正 SCC 能量的中心差分，双精度误差控制在
-`5e-6 Hartree/Bohr` 内；这项测试只加载隔离 shared library，不依赖或修改
-原始 `../xtbloom`。
+零温 CPU FP64 的驻定能量参数导数、解析前向力和完整 SCC 差分力训练均有
+限定体系的数值验收。CUDA staging 与 device evaluator 源码属于实验路径，
+其推理、训练与历史 smoke 的具体范围见[原生能力与证据](docs/native-capabilities.md)。
 
 ## 电荷和自旋约定
 
@@ -183,7 +169,7 @@ graph 保留期间会先复制 native callback 的密度缓冲区；ragged batch
 只用于检查有限的诊断状态，返回值明确标记为 `scc_validation="diagnostic-only"`；
 训练和数据集边界拒绝该状态，不会把未收敛结果送入优化器或标签。
 
-当请求力标签时，第一版对每个坐标的完整校正 SCC 能量做中心差分（每个结构
+当 CPU 回调训练请求力标签时，对每个坐标的完整校正 SCC 能量做中心差分（每个结构
 额外 `6 * natom` 次 native SCC），再把这些位移计算的 NN 图组合成可反传的力。
 因此力损失也会更新 NN 参数，并包含 SCC 密度响应；代价是计算昂贵。后续生产版
 已实现通用 `implicit_adjoint_gradients` 以及训练层的
@@ -209,18 +195,7 @@ F_surrogate = F_native + F_FD - stop_gradient(F_FD)
 
 `self_consistent_torch_batch`/`scc_train_batch_step` 支持 ragged 体系集合：native
 调用逐体系进行，能量图在一次 optimizer step 中合并，力结果按 `max_atoms` 补齐
-并提供 `atom_mask`。在 `cuda-device` 模式下，每个 ragged 成员的 SCC 数值阶段
-由 native CUDA evaluator 执行，训练层继续按成员合并 PyTorch 图。
-
-当前 bridge 允许模型参数在 CUDA 上。`native_backend="cuda-device"` 会把扁平
-checkpoint 上传到 CUDA context-owned arena，并在固定拓扑 SCC graph 中直接执行
-几何/电子/条件/fitting MLP、native-shell 投影密度、alpha/beta AO 势和 NN 能量；
-该路径不调用 Python callback，也不做每轮 host staging。隔离 xTBloom 仍支持
-`native_backend="cuda-host-staged"` 作为兼容性验证路径：CUDA context 上的
-callback 会同步切换到 context-owned CPU SCC cache，异步 enqueue 对该模式明确
-拒绝。当前 device evaluator 的科学范围是 native-shell diagonal projection、
-`electronic_dim // 2 <= 32` 和内置径向几何特征；完整 DeepATB 108-orbital
-eigenspectrum 与通用 DPA4 shell tensor 仍待后续接入。
+并提供 `atom_mask`。
 
 ## xTBloom 集成边界
 
@@ -233,9 +208,8 @@ eigenspectrum 与通用 DPA4 shell tensor 仍待后续接入。
 - SCC hook：为 alpha/beta Hamiltonian 注入 NN AO potentials；
 - force hook：当前已加入 AO overlap 导数和显式 geometry/projection force seam；
   外部 DPA4 shell tensor 的 Pulay/Lagrangian 项仍需补齐；
-- model runtime：研究版可使用 PyTorch callback；`cuda-device` 路径使用隔离
-  xTBloom 内置的 C++/CUDA evaluator，权重通过 context-owned device arena 保持
-  到 prepared graph 生命周期结束。
+- model runtime：PyTorch callback 由宿主端调用。实验性的 `cuda-device`
+  使用 xTBloom C++/CUDA evaluator 和 context-owned 权重缓冲。
 
 现阶段 `deepxtb.backend.XTBloomBackend` 只封装公开 single-point 接口，并对尚未存在的 density/SC 回调明确抛出 `NotImplementedError`，不会把冻结密度路径冒充严格自洽路径。
 严格路径通过 `XTBloomBackend(sc_bridge=...)` 注入本地 `SCCBridge`；隔离
@@ -257,7 +231,7 @@ Python/C++ 包。
 5. 严格总力与总能量中心差分误差小于 `1e-4 Hartree/Bohr`；
 6. 收敛后原子电荷总和与 `charge` 一致；
 7. ragged batch 中不同电荷/多重度可共存；
-8. CPU/CUDA 结果在明确容差内一致。
+8. CPU/CUDA 结果在明确容差内一致（后续验收目标）。
 
 ## 保密开发约束
 
