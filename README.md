@@ -502,3 +502,14 @@ work. Zero force weight requests no forces or displacement stencils, even when
 labels are present. Any failed stencil stops the run without success bundles.
 This CPU FP64 radial/smooth route is a small-system numerical reference, not
 scalable analytic mixed-response training or a chemical accuracy claim.
+
+## Controlled CPU feedback comparison (experimental)
+
+[The feedback experiment guide](docs/feedback-experiment.md) reuses this trainer
+to independently fit geometry-only, frozen uncorrected-density and
+self-consistent comparators with three fixed seeds and training-only elemental
+calibration. Route-bound artifacts and saved predictions support separate-process
+reload and offline coverage-aware reports. The
+[recorded study and clean-commit reproduction](docs/feedback-study-20261126.md) found insufficient
+evidence for feedback benefit at its small fixed budget and numerical resolution;
+the result does not establish general accuracy or feedback equivalence.
