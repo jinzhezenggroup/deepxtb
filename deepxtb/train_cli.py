@@ -297,12 +297,14 @@ def run_training(
         raise ValueError("rank_deficient_policy must be error or minimum_norm")
     manifest = _path(config["manifest"], config_path.parent, "manifest")
     dataset = load_reference_dataset(manifest, require_energy=True)
-    raw_splits = (
-        dataset.metadata.get("splits") if config["splits"] == "manifest"
-        else json.loads(_path(
+    if config["splits"] == "manifest":
+        raw_splits = dataset.metadata.get("splits")
+    elif isinstance(config["splits"], dict):
+        raw_splits = config["splits"]
+    else:
+        raw_splits = json.loads(_path(
             config["splits"], config_path.parent, "splits"
         ).read_text())
-    )
     splits = _validated_splits(dataset, raw_splits)
     identities = {**_dataset_identity(manifest),
                   "split_sha256": _sha256(_canonical(splits))}
