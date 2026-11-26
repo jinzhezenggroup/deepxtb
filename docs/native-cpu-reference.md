@@ -16,6 +16,12 @@ extracted wheel tree intact so the provider can load its bundled dependencies.
 Use a new build directory outside the source and keep the provider available
 at runtime.
 
+Use a full Git clone so CMake can derive the version from the source history.
+The [GitHub source archive for the same commit](https://api.github.com/repos/jinzhezenggroup/xtbloom/tarball/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
+can also be used. Extract it into a new directory and verify the `node:`
+entry in its expanded `.git_archival.txt` matches the pinned revision
+before running the same build commands.
+
 ```bash
 set -euo pipefail
 
@@ -49,17 +55,24 @@ cmake -S "$src" -B "$build" \
   -DXTBLOOM_BUILD_TESTS=OFF \
   -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=OFF \
   -DXTBLOOM_CPU_LINALG_LIBRARY="$provider"
-cmake --build "$build" --parallel 2
+cmake --build "$build" --target xtbloom --parallel 2
 
 header="$src/include/xtbloom/xtbloom.h"
-export DEEPXTB_XTBLOOM_LIBRARY="$build/libxtbloom.so"
+library="$build/libxtbloom.so"
 git -C "$src" rev-parse HEAD
-sha256sum "$header" "$provider" "$DEEPXTB_XTBLOOM_LIBRARY"
+sha256sum "$header" "$provider" "$library"
 ```
 
 Save the configure/build output with the compiler version, xTBloom commit,
 and hashes. The library hash identifies the resulting build and can vary
 with the toolchain.
+
+A clean build using CMake 3.31.8, GCC 11.4.0 and glibc 2.35 produced
+xTBloom v0.2.3 with SONAME `libxtbloom.so.0`. The source tree was
+`a7be52a1a1d28f5337f0d4deaee69cbf8c09c00a`. Its header SHA-256 was
+`efa572b47ef0a5bcec797dd48d0845f70c2c23bfccba826d63115b46c4eabca0`
+and its library SHA-256 was
+`aa5bbd02f7ff00402cc2f85c85d2bb45da4e4081c400d98bf6c4b7544981ec73`.
 
 ## Preflight and run the zero-correction check
 
@@ -69,10 +82,10 @@ as above:
 
 ```bash
 uv run --locked --no-sync python -m deepxtb.native_doctor \
-  --kind cpu --header "$header" --json
+  --kind cpu --library "$library" --header "$header" --json
 uv run --locked --no-sync pytest \
   tests/test_backend.py::test_cpu_zero_model_reproduces_same_library_baseline \
-  --require-native -q -rP
+  --require-native --native-library "$library" -q -rP
 ```
 
 The doctor verifies the shared library, expected C ABI and header/library
@@ -83,6 +96,10 @@ CPU FP64 with one native thread, and a radial model with native-shell spectrum
 features and zero parameters. The SCC iteration cap is 250, with charge
 tolerance `1e-8` and energy tolerance `1e-10 Hartree`. The test prints the
 two total energies and their difference.
+
+Keep the native path on the focused test command. Portable tests intentionally
+exercise conflicting and missing environment settings, so run the portable
+suite without native library environment variables set.
 
 To obtain a raw energy for comparison with a corrected calculation, use
 `bridge.baseline_energy(structure)` on the same CPU `NativeSCCBridge`. It
