@@ -116,7 +116,7 @@ def test_native_force_only_loss_parameter_directions(
         exact_force = float((reference.forces * coordinate_direction).sum())
         force_errors = []
         gradient_errors = {"electronic_encoder": [], "fitting": []}
-        for h in (3e-3, 1e-3, 3e-4):
+        for h in (1e-3, 3e-4, 1e-4):
             bridge.finite_difference_step = h
             calls.clear()
             result = bridge.self_consistent_torch(
@@ -206,6 +206,32 @@ def test_native_force_only_loss_parameter_directions(
         assert force_errors[-1] <= max(force_errors[0], 5e-8)
         for errors in gradient_errors.values():
             assert errors[-1] <= max(errors[0], 1e-8)
+    finally:
+        bridge.close()
+
+
+@pytest.mark.native_cpu
+def test_coarse_co_force_difference_is_rejected(native_cpu_library: Path):
+    """Preserve the rejected 3e-3 bohr candidate at the unchanged force gate."""
+    model, structure = _fixture("CO")
+    bridge = NativeSCCBridge(
+        model, library_path=native_cpu_library, projection_mode="native-shell",
+        finite_difference_step=3e-3, max_scc_iterations=500,
+        charge_tolerance=1e-10, energy_tolerance=1e-12,
+    )
+    try:
+        exact = bridge._compute_native_checked(
+            "coarse-step force oracle", structure,
+            callback_enabled=True, request_forces=True,
+        )
+        candidate = bridge.self_consistent_torch(
+            structure, correction_model=model, backend=XTBloomBackend(sc_bridge=bridge),
+            request_forces=True,
+        )
+        assert candidate.forces is not None
+        error = np.max(np.abs(candidate.forces.detach().numpy() - exact.forces))
+        print("REJECTED coordinate step 3e-3 bohr: error", error, "gate", 5e-6)
+        assert error > 5e-6
     finally:
         bridge.close()
 
