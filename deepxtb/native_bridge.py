@@ -12,9 +12,11 @@ fallback remains available for compatibility with small research models.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
@@ -31,6 +33,7 @@ from .backend import (
     _validate_scc_result,
 )
 from .descriptor import NATIVE_SHELL_ACTIVE_AO_PROJECTION
+from .frozen_baseline import BASELINE_SOURCE, FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
 from .native_abi import (
@@ -422,6 +425,8 @@ class NativeSCCBridge(SCCBridge):
         self._last_correction_energy_tensor: torch.Tensor | None = None
         self._last_correction_force_tensor: torch.Tensor | None = None
         self._last_density_state_tensor: torch.Tensor | None = None
+        self._capture_baseline_inputs = False
+        self._last_baseline_inputs: dict[str, Any] | None = None
         # The ordinary inference path may discard the autograd graph after
         # extracting the NN potential.  End-to-end SCC training temporarily
         # enables graph retention for energy-phase callbacks so the converged
@@ -1109,6 +1114,41 @@ class NativeSCCBridge(SCCBridge):
                 torch.as_tensor(value, device=device, dtype=dtype)
                 for value in overlap_shell_arrays
             ]
+            if getattr(self, "_capture_baseline_inputs", False):
+                # Observe the uncorrected eigensolve. Do not evaluate the NN,
+                # modify Hamiltonians, or add a learned energy at any phase.
+                if phase == _PHASE_POTENTIAL:
+                    if (
+                        not bool(hamiltonian)
+                        or hamiltonian_elements != spin_channels * nao * nao
+                        or bool(force) or force_elements != 0
+                    ):
+                        return _STATUS_INVALID_ARGUMENT
+                elif phase == _PHASE_ENERGY:
+                    if (
+                        bool(hamiltonian) or hamiltonian_elements != 0
+                        or bool(force) or force_elements != 0
+                    ):
+                        return _STATUS_INVALID_ARGUMENT
+                    self._last_baseline_inputs = {
+                        "geometry_features": geometry.detach().cpu().numpy().copy(),
+                        "density_charge": density_charge.detach().cpu().numpy().copy(),
+                        "density_spin": density_spin.detach().cpu().numpy().copy(),
+                        "overlap_shells": tuple(
+                            value.copy() for value in overlap_shell_arrays
+                        ),
+                        "active_ao_counts": tuple(int(x) for x in active_ao_counts),
+                    }
+                else:
+                    return _STATUS_INVALID_ARGUMENT
+                if not bool(energy):
+                    return _STATUS_INVALID_ARGUMENT
+                energy[0] = 0.0
+                self._last_callback_metadata = {
+                    "baseline_observer": True, "learned_potential_injected": False,
+                    "correction_energy_hartree": 0.0, "source": BASELINE_SOURCE,
+                }
+                return _STATUS_SUCCESS
             if phase == _PHASE_FORCE:
                 overlap_tensors = [
                     value.requires_grad_(True) for value in overlap_tensors
@@ -1562,6 +1602,136 @@ class NativeSCCBridge(SCCBridge):
         """Return the same-build zero-temperature GFN2 energy in Hartree."""
 
         return self.baseline_singlepoint(structure).energy
+
+    @property
+    def frozen_input_identity(self) -> dict[str, Any]:
+        """Exact supported CPU FP64 radial/smooth input and native identity.
+
+        Only the default radial geometry and the safely reconstructed bundle's
+        built-in radial callable are self-describing. Arbitrary callables have
+        no frozen-snapshot contract, even when their feature widths match.
+        """
+
+        from .bundle import RadialInferenceBundle
+
+        parameter = next(self.model.parameters())
+        if (
+            self.native_backend != "cpu" or self.electronic_temperature != 0.0
+            or parameter.device.type != "cpu" or parameter.dtype != torch.float64
+            or self.projection_mode != "native-shell"
+            or self.model.descriptor_config.descriptor_id != "pdm-smooth-trace-v2"
+        ):
+            raise ValueError(
+                "baseline snapshots require zero-temperature CPU FP64 smooth-v2"
+            )
+        cutoff = 6.0
+        if self.geometry_builder is not None:
+            owner = getattr(self.geometry_builder, "__self__", None)
+            function = getattr(self.geometry_builder, "__func__", None)
+            if (
+                type(owner) is not RadialInferenceBundle
+                or function is not RadialInferenceBundle.geometry_features
+                or owner.model is not self.model
+                or owner.config.n_radial != self.n_radial
+                or owner.config.descriptor_config != self.model.descriptor_config
+            ):
+                raise ValueError(
+                    "baseline snapshots require a declared built-in radial geometry"
+                )
+            cutoff = owner.config.cutoff
+        return {
+            "descriptor": self.model.descriptor_config.to_dict(),
+            "projection_mode": self.projection_mode,
+            "projection_width": self.projection_width,
+            "geometry": {"kind": "radial", "n_radial": self.n_radial,
+                         "cutoff_bohr": cutoff},
+            "model_dtype": str(parameter.dtype),
+            "scc_settings": self.calculation_settings.as_dict(),
+            "library_sha256": hashlib.sha256(
+                Path(self._library._name).read_bytes()
+            ).hexdigest(),
+        }
+
+    def capture_baseline_snapshot(
+        self, structure: StructureInput,
+    ) -> FrozenBaselineSnapshot:
+        """Capture owned uncorrected inputs with an exactly zero observer hook.
+
+        This is not detached corrected density. Both learned potential and
+        learned energy are zero throughout a real strict baseline SCC solve.
+        The result remains usable after later solves or ``close()``.
+        """
+
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be a StructureInput")
+        with self._lock:
+            identity = self.frozen_input_identity
+            self._last_baseline_inputs = None
+            previous = self._capture_baseline_inputs
+            self._capture_baseline_inputs = True
+            try:
+                result = self._compute_native_checked(
+                    "uncorrected baseline snapshot", structure,
+                    callback_enabled=True, request_forces=False,
+                )
+                if self._last_baseline_inputs is None:
+                    raise RuntimeError(
+                        "native baseline solve did not provide density inputs"
+                    )
+                metadata = {
+                    **result.metadata, "source": BASELINE_SOURCE,
+                    "baseline_observer": True, "learned_potential_injected": False,
+                    "correction_energy_hartree": 0.0,
+                }
+                return FrozenBaselineSnapshot.from_native_inputs(
+                    energy=result.energy, structure=structure,
+                    inputs=self._last_baseline_inputs, identity=identity,
+                    metadata=metadata,
+                )
+            finally:
+                self._capture_baseline_inputs = previous
+                self._last_baseline_inputs = None
+
+    def frozen_baseline_torch(
+        self, structure: StructureInput, *, correction_model: object,
+        backend: XTBloomBackend | None = None,
+        snapshot: FrozenBaselineSnapshot | None = None,
+        request_forces: bool = False,
+    ) -> DifferentiableSCCResult:
+        """Energy-only correction on uncorrected density, with no feedback.
+
+        A supplied snapshot performs no native work. A missing snapshot costs
+        one uncorrected observer SCC solve. This route has ordinary explicit
+        parameter gradients and makes no force/response derivative claim.
+        """
+
+        if correction_model is not self.model:
+            raise ValueError("correction_model must be this bridge's model")
+        if request_forces:
+            raise ValueError("frozen baseline snapshots support energy only")
+        if snapshot is not None and not isinstance(snapshot, FrozenBaselineSnapshot):
+            raise TypeError("snapshot must be an owned FrozenBaselineSnapshot")
+        if backend is not None:
+            self._check_backend(backend, training=True)
+        captured = snapshot is None
+        if snapshot is None:
+            snapshot = self.capture_baseline_snapshot(structure)
+        energy = snapshot.total_energy(
+            self.model, structure, expected_identity=self.frozen_input_identity,
+        )
+        return DifferentiableSCCResult(
+            energy=energy, base_energy=snapshot.energy,
+            metadata={
+                **snapshot.metadata, "energy_route": "frozen_baseline",
+                "snapshot_sha256": snapshot.sha256,
+                "corrected_scc_solves": 0,
+                "baseline_scc_solves": int(captured),
+                "displaced_scc_solves": 0,
+                "force_forward_mode": None,
+                "parameter_gradient_mode": "explicit_fixed_uncorrected_density",
+            },
+            energy_derivative_mode="explicit_fixed_uncorrected_density",
+        )
 
     def self_consistent(
         self,
