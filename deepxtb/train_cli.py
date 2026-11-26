@@ -12,17 +12,24 @@ import copy
 import hashlib
 import json
 import math
+import os
 import platform
 import random
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 import torch
 
-from .backend import StructureInput, XTBloomBackend, _require_strict_scc_metadata
+from .backend import (
+    SCCValidationError,
+    StructureInput,
+    XTBloomBackend,
+    _require_strict_scc_metadata,
+)
 from .bundle import (
     RadialInferenceBundle,
     RadialInferenceConfig,
@@ -255,13 +262,18 @@ def run_training(
         "format", "version", "manifest", "splits", "inference", "head",
         "optimization", "calibration",
     }, "training config")
-    if config["format"] != "deepxtb.energy_training" or config["version"] != 1:
+    if (
+        config["format"] != "deepxtb.energy_training"
+        or type(config["version"]) is not int or config["version"] != 1
+    ):
         raise ValueError("unsupported energy-training configuration version")
     head = _keys(config["head"], {
         "hidden_dim", "output_scale", "fit_element_constants",
     }, "head")
     _integer(head["hidden_dim"], "hidden_dim")
     _positive(head["output_scale"], "output_scale")
+    if head["hidden_dim"] > 2048 or head["output_scale"] > 1.0e6:
+        raise ValueError("head exceeds the safe inference-bundle size limits")
     if type(head["fit_element_constants"]) is not bool:
         raise ValueError("fit_element_constants must be boolean")
     optimization = _keys(config["optimization"], {
@@ -362,6 +374,12 @@ def run_training(
         "git": _git_identity(Path(__file__).resolve().parent.parent),
         "python": platform.python_version(), "torch": torch.__version__,
         "numpy": np.__version__, "seed": seed,
+        "hostname": platform.node(), "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "invocation": {
+            "config": str(config_path), "library_path": str(library_path),
+            "output": str(output),
+        },
         "library_identity": dict(library_identity),
         "scc_settings": dict(inference_config.scc_settings),
         "derivative_mode": "parameter_gradient_surrogate",
@@ -376,7 +394,7 @@ def run_training(
     _write_json(output / "run_identity.json", run_identity)
     history: dict[str, Any] = {
         "status": "RUNNING", "identity": run_identity, "epochs": [],
-        "best_epoch": None, "scc_failures": [],
+        "best_epoch": None, "failures": [], "scc_failures": [],
         "test_partition_used_for_training_or_selection": False,
         "scc_cost_contract": {
             "differentiable_frame_native_solves": 2,
@@ -545,7 +563,9 @@ def run_training(
         }
         history["status"] = "FAIL"
         history["wall_seconds"] = time.perf_counter() - started_run
-        history["scc_failures"].append(failure)
+        history["failures"].append(failure)
+        if isinstance(error, SCCValidationError):
+            history["scc_failures"].append(failure)
         _write_json(output / "failure.json", failure)
         _write_json(output / "metrics.json", history)
         raise
