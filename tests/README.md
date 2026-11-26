@@ -65,3 +65,10 @@ use the capability fixture.
 A reproducible positive/negative gate sequence, pinned supported-library
 identity, and the recorded CPU acceptance results are in
 [Portable and native CPU test acceptance](../docs/native-test-acceptance.md).
+
+For intermittent native process failures, `python -m deepxtb.native_repro`
+repeats the ragged fixture or the native CPU selection in separate required-native
+processes and preserves signals, timeouts and logs. See
+[the runtime diagnostic guide](../docs/native-runtime-diagnostics.md). The native
+environment-growth regression also checks that the process exits normally,
+including teardown; a finite SCC scalar alone does not pass that gate.

@@ -136,6 +136,7 @@ def test_cpu_preflight_accepts_core_and_reports_cuda_as_optional(
     report = inspect_native_library(library_path)
 
     assert report.usable
+    assert report.compatibility_error is None
     assert report.missing_symbols == ()
     assert report.abi_mismatches == ()
     assert all(check.valid for check in report.abi_checks)
@@ -219,3 +220,71 @@ def test_doctor_emits_machine_readable_report(
     assert payload["missing_symbols"] == []
     assert payload["abi_mismatches"] == []
     assert all(check["valid"] for check in payload["abi_checks"])
+
+
+@pytest.mark.parametrize(
+    ("kind", "require_device_symbols"),
+    [("cpu", False), ("cuda", False), ("cuda", True)],
+)
+def test_known_unsafe_build_is_rejected_before_any_native_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    require_device_symbols: bool,
+) -> None:
+    """The exact crashing binary cannot bypass the gate through backend mode."""
+
+    library_path = tmp_path / "renamed-library.so"
+    library_path.write_bytes(b"portable provenance fixture, never loaded")
+    unsafe_hash = (
+        "9628d0bd097f62e9696f51f5a549ec7f33ae9191a59dd390aa0116363bb1b2cf"
+    )
+    monkeypatch.setattr(native_config, "_sha256", lambda _: unsafe_hash)
+    load_calls: list[str] = []
+
+    def forbidden_load(path: str) -> None:
+        load_calls.append(path)
+        pytest.fail("known unsafe builds must be rejected before ctypes.CDLL")
+
+    monkeypatch.setattr(native_config.ctypes, "CDLL", forbidden_load)
+    report = inspect_native_library(
+        library_path, kind=kind, require_device_symbols=require_device_symbols,
+        environ={},
+    )
+    assert not report.usable
+    assert report.library_sha256 == unsafe_hash
+    assert report.path == library_path.resolve()
+    assert report.load_error is None
+    assert report.abi_checks == () and report.abi_mismatches == ()
+    assert report.missing_symbols == ()
+    assert report.missing_optional_cuda_symbols == ()
+    message = report.describe_failure()
+    assert unsafe_hash in message
+    assert "https://github.com/jinzhezenggroup/deepxtb/issues/114" in message
+    assert "docs/native-cpu-reference.md" in message
+    assert "symbol and ABI probes NOT RUN" in message
+    assert report.as_dict()["compatibility_error"] == report.compatibility_error
+    with pytest.raises(NativeLibraryError, match="known unsafe"):
+        load_native_library(
+            library_path, kind=kind, require_device_symbols=require_device_symbols,
+            environ={},
+        )
+
+    # A JSON doctor report carries the same reason without loading the binary.
+    monkeypatch.delenv("DEEPXTB_XTBLOOM_LIBRARY", raising=False)
+    monkeypatch.delenv("DEEPXTB_XTBLOOM_CUDA_LIBRARY", raising=False)
+    monkeypatch.delenv("XTBLOOM_LIBRARY", raising=False)
+    arguments = ["--library", str(library_path), "--kind", kind, "--json"]
+    if require_device_symbols:
+        arguments.append("--require-device-symbols")
+    assert native_doctor_main(arguments) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["usable"] is False
+    assert payload["library_sha256"] == unsafe_hash
+    assert payload["compatibility_error"] == report.compatibility_error
+    assert payload["abi_checks"] == []
+    arguments.remove("--json")
+    assert native_doctor_main(arguments) == 1
+    assert "compatibility_error: known unsafe" in capsys.readouterr().out
+    assert load_calls == []

@@ -114,3 +114,11 @@ Set `DEEPXTB_XTBLOOM_CUDA_LIBRARY` for either CUDA context route. The doctor
 checks loadable symbols and the base ABI without running SCC. Configure both
 the selected library and CUDA runtime for the marked tests. A skipped test,
 successful ABI preflight or build alone provides no GPU runtime evidence.
+
+## CPU provider runtime compatibility
+
+The published OpenBLAS reference remains the supported CPU build. One exact
+MKL research build is rejected before native loading after reproduced
+SIGSEGV failures, despite valid initializer layouts. This restriction does not
+classify every MKL build or certify unlisted libraries. See the
+[runtime failure record and diagnostic command](native-runtime-diagnostics.md).
