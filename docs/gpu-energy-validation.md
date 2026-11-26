@@ -116,7 +116,8 @@ and all three branches at each step was:
 | `1e-4` | `8.0731e-11` |
 
 The unchanged 32-frame GPU example completed two epochs, 112 native solves and
-8 checked CUDA optimizer updates in 15.63 seconds of command wall time.
+8 checked CUDA optimizer updates with a recorded training-run wall time of
+15.63 seconds (excluding process startup and configuration preflight).
 Parameters and active gradients remained on `cuda:0`; CPU SCC remained FP64.
 Both epochs retained 16/16 training and 8/8 validation coverage; the 8 test
 frames were not used for fitting or model selection. Electronic, fitting and
