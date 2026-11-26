@@ -478,7 +478,7 @@ class XTBloomBackend:
                 electronic_temperature, electronic_temperature_unit,
             )
         )
-        self.energy_kind = energy_kind or (
+        self.energy_kind = energy_kind if energy_kind is not None else (
             "internal_energy" if self.electronic_temperature == 0
             else "helmholtz_free_energy"
         )

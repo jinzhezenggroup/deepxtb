@@ -23,11 +23,13 @@ from deepxtb import (
 from deepxtb.scc_settings import SCCSettings, temperature_in_hartree
 
 
-def _model():
+def _model(projection_id="native-shell-v1"):
     torch.manual_seed(20261126)
     return DeepXTBDPA4Model(
         19, 8, hidden_dim=8, output_scale=0.1,
-        descriptor_config=PDMDescriptorConfig(mode="smooth_trace", scale=4),
+        descriptor_config=PDMDescriptorConfig(
+            mode="smooth_trace", scale=4, projection_id=projection_id,
+        ),
     ).double()
 
 
@@ -128,6 +130,11 @@ def test_implicit_training_requires_explicit_genuine_state_objective():
         )
     assert theta[6].item() == 0
     assert not optimizer.state
+    with pytest.raises(ValueError, match="returned the parameter-gradient surrogate"):
+        scc_train_step_implicit(
+            model, bridge, _structure(), 0., optimizer, residual,
+            state_objective_fn=lambda d: result.energy,
+        )
     # Independent analytic reference: E=0.5*D², D*=theta/2=1.
     with torch.no_grad():
         theta[6] = 2
@@ -139,16 +146,26 @@ def test_implicit_training_requires_explicit_genuine_state_objective():
 
 
 @pytest.mark.native_cpu
+@pytest.mark.parametrize("molecule", ["CO", "water"])
 @pytest.mark.parametrize("tolerances", [(1e-8, 1e-10), (1e-10, 1e-12)])
-def test_native_stationary_parameter_directions(native_cpu_library: Path, tolerances):
-    model = _model()
+def test_native_stationary_parameter_directions(
+    native_cpu_library: Path, tolerances, molecule,
+):
+    model = _model(
+        "native-shell-active-ao-v2" if molecule == "water" else "native-shell-v1"
+    )
     bridge = NativeSCCBridge(
         model, library_path=native_cpu_library, projection_mode="native-shell",
         max_scc_iterations=500, charge_tolerance=tolerances[0],
         energy_tolerance=tolerances[1],
     )
     backend = XTBloomBackend(sc_bridge=bridge)
-    structure = _structure()
+    structure = (
+        StructureInput(
+            np.array([8, 1, 1]),
+            np.array([[0., 0., 0.], [1.81, 0., 0.], [-0.45, 1.75, 0.]]),
+        ) if molecule == "water" else _structure()
+    )
     try:
         result = bridge.self_consistent_torch(
             structure, correction_model=model, backend=backend,
@@ -196,7 +213,7 @@ def test_native_stationary_parameter_directions(native_cpu_library: Path, tolera
                 analytic = norm.item()
                 error = abs(numerical - analytic)
                 errors.append(error)
-                print(name, tolerances, epsilon, analytic, numerical, error)
+                print(molecule, name, tolerances, epsilon, analytic, numerical, error)
                 assert error <= 1e-8 + 2e-3 * max(abs(analytic), abs(numerical))
             with torch.no_grad():
                 for p, original in zip(params, originals, strict=True):
