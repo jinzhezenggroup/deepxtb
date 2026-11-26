@@ -20,7 +20,7 @@ from deepxtb import (
     scc_train_step,
     scc_train_step_implicit,
 )
-from deepxtb.scc_settings import SCCSettings, temperature_in_hartree
+from deepxtb.scc_settings import KELVIN_TO_HARTREE, SCCSettings, temperature_in_hartree
 
 
 def _model(projection_id="native-shell-v1"):
@@ -84,6 +84,68 @@ def test_kelvin_conversion_and_finite_temperature_training_gate():
             temperature_in_hartree(value, "kelvin")
     with pytest.raises(ValueError, match="unit"):
         temperature_in_hartree(1, "celsius")
+
+
+@pytest.mark.parametrize("temperature_options", [
+    {"electronic_temperature": 300.},
+    {"electronic_temperature": 300., "electronic_temperature_unit": "kelvin"},
+    {
+        "electronic_temperature": 300. * KELVIN_TO_HARTREE,
+        "electronic_temperature_unit": "hartree",
+    },
+    {},  # Inherit the native bridge's canonical k_B T, not a Kelvin number.
+])
+def test_public_python_adapter_receives_kelvin(temperature_options, monkeypatch):
+    bridge = _configuration_bridge(_model())
+    bridge.electronic_temperature = 300. * KELVIN_TO_HARTREE
+    backend = XTBloomBackend(sc_bridge=bridge, **temperature_options)
+    calls = []
+
+    class PublicCalculator:
+        def __init__(self, *args, **kwargs):
+            calls.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def singlepoint(self):
+            return SimpleNamespace(
+                energy=-6., forces=np.zeros((2, 3)), charges=np.zeros(2),
+                scc_status=0, scc_converged=True, scc_iterations=5,
+            )
+
+    monkeypatch.setattr(backend, "_import_xtbloom", lambda: PublicCalculator)
+    result = backend.singlepoint(_structure())
+    assert calls[0]["electronic_temperature"] == pytest.approx(300.)
+    assert backend.electronic_temperature == pytest.approx(300. * KELVIN_TO_HARTREE)
+    assert result.metadata["electronic_temperature"] == pytest.approx(300.)
+    assert result.metadata["electronic_temperature_unit"] == "kelvin"
+    assert result.metadata["native_electronic_temperature"] == pytest.approx(
+        300. * KELVIN_TO_HARTREE
+    )
+    assert result.metadata["native_electronic_temperature_unit"] == "hartree"
+    assert result.metadata["energy_kind"] == "helmholtz_free_energy"
+
+
+@pytest.mark.parametrize("temperature,energy_kind", [
+    (300., "internal_energy"), (0., "helmholtz_free_energy"), (0., "unknown"),
+])
+def test_public_energy_kind_mismatch_fails_before_import(
+    temperature, energy_kind, monkeypatch,
+):
+    backend = XTBloomBackend(
+        electronic_temperature=temperature, energy_kind=energy_kind,
+    )
+
+    def unexpected_import():
+        pytest.fail("invalid energy-kind requests must fail before backend import")
+
+    monkeypatch.setattr(backend, "_import_xtbloom", unexpected_import)
+    with pytest.raises(ValueError, match="energy_kind"):
+        backend.singlepoint(_structure())
 
 
 def test_requested_energy_kind_fails_before_native_library_load():
