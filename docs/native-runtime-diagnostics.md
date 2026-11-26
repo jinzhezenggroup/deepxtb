@@ -50,10 +50,23 @@ uv run --locked --no-sync python -m deepxtb.native_repro \
 and environment-lifecycle effects, use `--selection native_cpu`. Every attempt
 runs a fresh `python -m pytest ... --require-native` process. The diagnostic
 stops at the first nonzero exit, signal or timeout, retains separate stdout
-and stderr, and atomically updates `report.json` before and after each attempt.
+and stderr plus each attempt's JUnit XML, and atomically updates `report.json`
+before and after each attempt. A zero exit is accepted only when pytest's
+JUnit statistics verify at least one passed test call and no skipped, failed
+or errored tests. Both selections enforce the `native_cpu` marker; the ragged
+selection additionally requires its exact requested testcase to have passed,
+so deselecting it and adding unrelated passing tests cannot replace the gate.
+The command fixes a dedicated `deepxtb_native_repro` JUnit prefix to identify
+that testcase unambiguously; this report setting overrides a configured JUnit
+prefix without changing the test's scientific settings or the environment.
+Collection-only, setup-only, all-skipped runs and missing or
+malformed execution evidence are failures, including when options come from
+`PYTEST_ADDOPTS` or project configuration. The report retains the counts and
+validation error for each attempt; they cannot override a signal or timeout.
 It refuses an existing output directory. A timeout kills the child's process
-group, including a debugger inferior. `PASS` means the requested bounded
-process checks completed; it does not establish general native safety.
+group, including a debugger inferior. `PASS` means the requested bounded pytest
+calls passed and their processes exited normally; it does not establish
+general native safety.
 
 The report records source SHA/status, lockfile hash, tracked-diff hash,
 untracked Python hashes, Python/package versions, library identity, exact

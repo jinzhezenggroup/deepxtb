@@ -22,10 +22,12 @@ import time
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Sequence
+from xml.etree import ElementTree
 
 _RAGGED_TEST = (
     "tests/test_backend.py::test_scc_batch_step_combines_ragged_member_graphs"
 )
+_JUNIT_PREFIX = "deepxtb_native_repro"
 _ENVIRONMENT = (
     "XTBLOOM_CPU_ISA", "OMP_NUM_THREADS", "OMP_DYNAMIC", "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS", "MKL_THREADING_LAYER", "MKL_INTERFACE_LAYER",
@@ -103,13 +105,59 @@ def _write_report(path: Path, report: dict[str, Any]) -> None:
 
 
 def _pytest_command(library: Path, selection: str) -> list[str]:
-    targets = ["tests", "-m", "native_cpu"] if selection == "native_cpu" else [
-        _RAGGED_TEST
-    ]
+    targets = ["tests"] if selection == "native_cpu" else [_RAGGED_TEST]
     return [
-        sys.executable, "-m", "pytest", *targets, "--require-native",
+        sys.executable, "-m", "pytest", *targets, "-m", "native_cpu",
+        "--require-native",
         "--native-library", str(library), "-q", "-rs",
     ]
+
+
+def _pytest_outcome(path: Path, *, selection: str) -> dict[str, Any]:
+    """Require pytest's call-phase pass statistics, not just a zero exit."""
+
+    counts = None
+    error = None
+    try:
+        root = ElementTree.parse(path).getroot()
+        suites = [root] if root.tag == "testsuite" else (
+            list(root.findall("testsuite")) if root.tag == "testsuites" else []
+        )
+        if not suites:
+            raise ValueError("JUnit report has no pytest test suites")
+        counts = dict.fromkeys(("tests", "errors", "failures", "skipped"), 0)
+        for suite in suites:
+            for name in counts:
+                value = int(suite.attrib[name])
+                if value < 0:
+                    raise ValueError(f"negative JUnit {name} count")
+                counts[name] += value
+        counts["passed"] = counts["tests"] - sum(
+            counts[name] for name in ("errors", "failures", "skipped")
+        )
+        if any(counts[name] for name in ("errors", "failures", "skipped")):
+            raise ValueError("pytest reported errors, failures or skipped tests")
+        if counts["passed"] <= 0:
+            raise ValueError("pytest reported no passed test calls")
+        cases = [case for suite in suites for case in suite.findall("testcase")]
+        if counts["passed"] != len(cases) or any(
+            case.find(outcome) is not None for case in cases
+            for outcome in ("skipped", "failure", "error")
+        ):
+            raise ValueError("JUnit call counts do not match passed test cases")
+        if selection == "ragged":
+            filename, name = _RAGGED_TEST.split("::")
+            classname = (
+                f"{_JUNIT_PREFIX}." + filename.removesuffix(".py").replace("/", ".")
+            )
+            if not any(
+                case.get("name") == name and case.get("classname") == classname
+                for case in cases
+            ):
+                raise ValueError(f"requested native test did not pass: {_RAGGED_TEST}")
+    except (OSError, ElementTree.ParseError, KeyError, ValueError) as exc:
+        error = f"cannot verify executed pytest passes: {exc}"
+    return {"counts": counts, "error": error}
 
 
 def _kill_process_group(process: subprocess.Popen) -> None:
@@ -223,7 +271,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             artifacts.append({"path": str(resolved), "sha256": _sha256(resolved)})
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(f"cannot establish source/library provenance: {exc}")
-    command = _pytest_command(library, args.selection)
+    pending_junit = output / "pytest.junit.xml"
+    command = [
+        *_pytest_command(library, args.selection),
+        "--junit-prefix", _JUNIT_PREFIX, "--junitxml", str(pending_junit),
+    ]
     debugger_commands = output / "gdb-commands.txt" if debugger else None
     if debugger:
         command = [
@@ -260,7 +312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "debugger_commands_file": (
             debugger_commands.name if debugger_commands else None
         ),
-        "scope": "bounded process outcomes; does not certify native SCC safety",
+        "scope": "bounded executed pytest passes; does not certify native SCC safety",
     }
     report_path = output / "report.json"
     _write_report(report_path, report)
@@ -270,6 +322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "index": index, "status": "RUNNING",
                 "stdout": f"attempt-{index:04d}.stdout.txt",
                 "stderr": f"attempt-{index:04d}.stderr.txt",
+                "junit_xml": f"attempt-{index:04d}.junit.xml",
             }
             report["attempts"].append(attempt)
             _write_report(report_path, report)
@@ -279,6 +332,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stderr=output / attempt["stderr"], debugger=bool(debugger),
                 environment_overrides=environment_overrides,
             ))
+            junit = output / attempt["junit_xml"]
+            if pending_junit.is_file():
+                pending_junit.replace(junit)
+            attempt["pytest"] = _pytest_outcome(junit, selection=args.selection)
+            if attempt["status"] == "PASS" and attempt["pytest"]["error"]:
+                attempt["status"] = "FAIL"
             if attempt["status"] != "PASS":
                 report["status"] = "FAIL"
                 break

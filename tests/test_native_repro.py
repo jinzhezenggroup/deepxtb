@@ -16,6 +16,22 @@ from deepxtb import native_repro
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 
+_PASSED_JUNIT = (
+    '<testsuites><testsuite tests="1" errors="0" failures="0" skipped="0">'
+    '<testcase classname="deepxtb_native_repro.tests.test_backend" '
+    'name="test_scc_batch_step_combines_ragged_member_graphs"/>'
+    '</testsuite></testsuites>'
+)
+
+
+def _protocol_child(program: str) -> list[str]:
+    """Emit protocol evidence for a synthetic process-outcome fixture only."""
+
+    return [
+        sys.executable, "-c", "import sys; from pathlib import Path; "
+        f"{program}; Path(sys.argv[-1]).write_text({_PASSED_JUNIT!r})",
+    ]
+
 
 @pytest.fixture
 def diagnostic_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -44,10 +60,9 @@ def test_repeated_processes_preserve_provenance_and_logs(
 ) -> None:
     monkeypatch.setenv("XTBLOOM_CPU_ISA", "baseline")
     monkeypatch.setenv("PRIVATE_TEST_SECRET", "never report this")
-    monkeypatch.setattr(native_repro, "_pytest_command", lambda *_: [
-        sys.executable, "-c",
+    monkeypatch.setattr(native_repro, "_pytest_command", lambda *_: _protocol_child(
         "import os,sys; print(os.getpid()); print('stderr retained',file=sys.stderr)",
-    ])
+    ))
     artifact = tmp_path / "header.h"
     artifact.write_bytes(b"public header identity")
     output = tmp_path / "results"
@@ -83,10 +98,14 @@ def test_repeated_processes_preserve_provenance_and_logs(
     pids = []
     for attempt in report["attempts"]:
         assert attempt["returncode"] == 0 and attempt["status"] == "PASS"
+        assert attempt["pytest"]["counts"]["passed"] == 1
+        assert attempt["pytest"]["error"] is None
+        assert (output / attempt["junit_xml"]).read_text() == _PASSED_JUNIT
         pids.append((output / attempt["stdout"]).read_text().strip())
         assert "stderr retained" in (output / attempt["stderr"]).read_text()
     assert len(pids) == 2 and len(set(pids)) == 2
     assert not (output / "report.json.tmp").exists()
+    assert not (output / "pytest.junit.xml").exists()
 
 
 def test_signal_failure_is_retained_and_stops_repetition(
@@ -133,7 +152,9 @@ def test_gdb_signal_is_failure_even_if_debugger_returns_zero(
     debugger = tmp_path / "gdb"
     debugger.write_text(
         "#!/bin/sh\nprintf 'Program received signal SIGSEGV, Segmentation fault.\\n'\n"
-        "printf 'locale=%s/%s\\n' \"$LC_ALL\" \"$LANG\"\n",
+        "printf 'locale=%s/%s\\n' \"$LC_ALL\" \"$LANG\"\n"
+        "for argument do last=$argument; done\n"
+        f"printf '%s' '{_PASSED_JUNIT}' > \"$last\"\n",
         encoding="utf-8",
     )
     debugger.chmod(0o755)
@@ -146,6 +167,7 @@ def test_gdb_signal_is_failure_even_if_debugger_returns_zero(
     assert report["status"] == "FAIL" and len(report["attempts"]) == 1
     assert report["attempts"][0]["returncode"] == 0
     assert report["attempts"][0]["debugger_reported_signal"] == "SIGSEGV"
+    assert report["attempts"][0]["pytest"]["counts"]["passed"] == 1
     assert report["environment_overrides"] == {"LC_ALL": "C", "LANG": "C"}
     assert os.environ["LC_ALL"] == "parent-locale"
     assert os.environ["LANG"] == "parent-language"
@@ -165,9 +187,11 @@ def test_gdb_signal_is_failure_even_if_debugger_returns_zero(
         "if $_isvoid($_exitcode)\n  info proc mappings\n"
         "  x/12i $pc\n  info registers\nend\n"
     ) in script
-    assert command[command.index("--args") + 1:] == native_repro._pytest_command(
-        diagnostic_checkout, "ragged",
-    )
+    assert command[command.index("--args") + 1:] == [
+        *native_repro._pytest_command(diagnostic_checkout, "ragged"),
+        "--junit-prefix", native_repro._JUNIT_PREFIX,
+        "--junitxml", str(output / "pytest.junit.xml"),
+    ]
     assert "--require-native" in command
 
 
@@ -211,9 +235,9 @@ def test_dirty_source_records_patch_and_untracked_python_hashes(
 ) -> None:
     Path("uv.lock").write_text("modified lock identity\n", encoding="utf-8")
     Path("untracked.py").write_text("# untracked source\n", encoding="utf-8")
-    monkeypatch.setattr(native_repro, "_pytest_command", lambda *_: [
-        sys.executable, "-c", "pass",
-    ])
+    monkeypatch.setattr(native_repro, "_pytest_command", lambda *_: _protocol_child(
+        "pass",
+    ))
     output = tmp_path / "dirty"
     assert native_repro.main(_args(diagnostic_checkout, output)) == 0
     source = json.loads((output / "report.json").read_text())["source"]
@@ -227,3 +251,192 @@ def test_dirty_source_records_patch_and_untracked_python_hashes(
         "path": "untracked.py",
         "sha256": hashlib.sha256(Path("untracked.py").read_bytes()).hexdigest(),
     }]
+
+
+@pytest.fixture
+def real_pytest_checkout(
+    diagnostic_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """Run real pytest in a tiny repository, without native/SCC claims."""
+
+    Path("pytest.ini").write_text("[pytest]\n")
+    Path("tests").mkdir()
+    Path("tests/test_backend.py").write_text(
+        "import pytest\npytestmark = pytest.mark.native_cpu\n"
+        "def test_scc_batch_step_combines_ragged_member_graphs():\n"
+        "    assert 2 + 2 == 4\n"
+    )
+    Path("conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--require-native', action='store_true')\n"
+        "    parser.addoption('--native-library')\n"
+        "def pytest_configure(config):\n"
+        "    config.addinivalue_line('markers', 'native_cpu: protocol fixture')\n"
+        "    config.addinivalue_line('markers', 'portable: protocol fixture')\n"
+    )
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    return diagnostic_checkout
+
+
+@pytest.mark.parametrize("prefix", [None, "diagnostic.prefix"])
+def test_actual_pytest_passes_have_retained_call_evidence(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    prefix: str | None,
+) -> None:
+    if prefix:
+        monkeypatch.setenv("PYTEST_ADDOPTS", f"--junit-prefix={prefix}")
+    output = tmp_path / "actual-passes"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 0
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "PASS" and len(report["attempts"]) == 2
+    for attempt in report["attempts"]:
+        assert attempt["pytest"] == {
+            "counts": {"tests": 1, "passed": 1, "errors": 0,
+                       "failures": 0, "skipped": 0},
+            "error": None,
+        }
+        xml = (output / attempt["junit_xml"]).read_text()
+        assert 'classname="deepxtb_native_repro.tests.test_backend"' in xml
+    if prefix:
+        assert report["environment"]["PYTEST_ADDOPTS"] == f"--junit-prefix={prefix}"
+    command = report["command"]
+    assert command[command.index("--junit-prefix") + 1] == "deepxtb_native_repro"
+    assert not (output / "pytest.junit.xml").exists()
+
+
+@pytest.mark.parametrize("source", ["environment", "project"])
+@pytest.mark.parametrize("option", ["--collect-only", "--co", "--setup-only"])
+def test_nonexecution_modes_cannot_report_pass(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    source: str, option: str,
+) -> None:
+    if source == "environment":
+        monkeypatch.setenv("PYTEST_ADDOPTS", option)
+    else:
+        Path("pytest.ini").write_text(f"[pytest]\naddopts = {option}\n")
+    output = tmp_path / "nonexecution"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "FAIL" and len(report["attempts"]) == 1
+    attempt = report["attempts"][0]
+    assert attempt["returncode"] == 0 and attempt["status"] == "FAIL"
+    assert attempt["pytest"]["counts"]["tests"] == 0
+    assert attempt["pytest"]["counts"]["passed"] == 0
+    assert "no passed test calls" in attempt["pytest"]["error"]
+    assert (output / attempt["junit_xml"]).is_file()
+
+
+@pytest.mark.parametrize("include_pass", [False, True])
+def test_skipped_pytest_calls_are_not_native_acceptance(
+    real_pytest_checkout: Path, tmp_path: Path, include_pass: bool,
+) -> None:
+    Path("tests/test_backend.py").write_text(
+        "import pytest\npytestmark = pytest.mark.native_cpu\n"
+        "@pytest.mark.skip(reason='protocol fixture')\n"
+        "def test_scc_batch_step_combines_ragged_member_graphs():\n    pass\n"
+        + ("def test_passed():\n    assert True\n" if include_pass else "")
+    )
+    output = tmp_path / "skipped-calls"
+    assert native_repro.main([
+        *_args(real_pytest_checkout, output), "--selection", "native_cpu",
+    ]) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "FAIL" and len(report["attempts"]) == 1
+    attempt = report["attempts"][0]
+    assert attempt["returncode"] == 0
+    assert attempt["pytest"]["counts"]["passed"] == int(include_pass)
+    assert attempt["pytest"]["counts"]["skipped"] == 1
+    assert "skipped tests" in attempt["pytest"]["error"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed"])
+def test_missing_or_malformed_junit_cannot_report_pass(
+    real_pytest_checkout: Path, tmp_path: Path, damage: str,
+) -> None:
+    operation = "path.unlink()" if damage == "missing" else (
+        "path.write_text('<truncated')"
+    )
+    Path("conftest.py").write_text(Path("conftest.py").read_text() + (
+        "from pathlib import Path\n"
+        "def pytest_unconfigure(config):\n"
+        "    path = Path(config.getoption('xmlpath'))\n"
+        f"    {operation}\n"
+    ))
+    output = tmp_path / "damaged-junit"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "FAIL" and len(report["attempts"]) == 1
+    attempt = report["attempts"][0]
+    assert attempt["returncode"] == 0 and attempt["status"] == "FAIL"
+    assert attempt["pytest"]["error"]
+    assert (output / attempt["junit_xml"]).exists() == (damage == "malformed")
+
+
+@pytest.mark.parametrize("replacement_marker", ["portable", "native_cpu"])
+def test_deselected_ragged_target_cannot_be_replaced_by_another_pass(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    replacement_marker: str,
+) -> None:
+    Path("tests/test_replacement.py").write_text(
+        "import pytest\n"
+        f"@pytest.mark.{replacement_marker}\n"
+        "def test_replacement():\n    assert True\n"
+    )
+    monkeypatch.setenv(
+        "PYTEST_ADDOPTS",
+        f"--deselect={native_repro._RAGGED_TEST} tests/test_replacement.py",
+    )
+    output = tmp_path / "replacement"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "FAIL" and len(report["attempts"]) == 1
+    attempt = report["attempts"][0]
+    if replacement_marker == "native_cpu":
+        assert attempt["returncode"] == 0
+        assert attempt["pytest"]["counts"]["passed"] == 1
+        assert "requested native test did not pass" in attempt["pytest"]["error"]
+    else:
+        assert attempt["returncode"] != 0
+        assert attempt["pytest"]["counts"]["passed"] == 0
+
+
+def test_environment_marker_cannot_replace_native_selection(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-m portable")
+    output = tmp_path / "marker-selection"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 0
+    report = json.loads((output / "report.json").read_text())
+    assert report["environment"]["PYTEST_ADDOPTS"] == "-m portable"
+    command = report["command"]
+    selector = command.index("-m", command.index("pytest") + 1)
+    assert command[selector + 1] == "native_cpu"
+    for attempt in report["attempts"]:
+        assert attempt["status"] == "PASS"
+        assert attempt["pytest"]["counts"]["passed"] == 1
+
+
+def test_same_named_ragged_case_in_another_module_cannot_replace_target(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nested = Path("nested/tests")
+    nested.mkdir(parents=True)
+    (nested / "test_backend.py").write_text(
+        "import pytest\npytestmark = pytest.mark.native_cpu\n"
+        "def test_scc_batch_step_combines_ragged_member_graphs():\n"
+        "    assert True\n"
+    )
+    monkeypatch.setenv(
+        "PYTEST_ADDOPTS",
+        f"--deselect={native_repro._RAGGED_TEST} --import-mode=importlib "
+        "nested/tests/test_backend.py",
+    )
+    output = tmp_path / "same-name-replacement"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 1
+    report = json.loads((output / "report.json").read_text())
+    attempt = report["attempts"][0]
+    assert report["status"] == "FAIL" and len(report["attempts"]) == 1
+    assert attempt["returncode"] == 0
+    assert attempt["pytest"]["counts"]["passed"] == 1
+    assert "requested native test did not pass" in attempt["pytest"]["error"]
