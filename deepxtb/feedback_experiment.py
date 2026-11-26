@@ -207,7 +207,23 @@ def _calibration_identity(calibration):
     return {key: calibration[key] for key in keys}
 
 
+def _load_protocol_dataset(protocol):
+    manifest = protocol["training"]["manifest"]
+    if any(
+        protocol[key] != value for key, value in dataset_identity(manifest).items()
+    ):
+        raise ValueError("experiment dataset hash mismatch")
+    return load_reference_dataset(manifest, require_energy=True)
+
+
 def _validate_protocol_calibration(calibration, protocol, dataset, frames):
+    if (
+        calibration.get("format") != "deepxtb.initial_calibration"
+        or type(calibration.get("version")) is not int
+        or calibration["version"] != 1
+        or calibration.get("fitted") is not True
+    ):
+        raise ValueError("feedback comparators require fitted initial calibration")
     expected_inference = copy.deepcopy(protocol["training"]["inference"])
     expected_inference["library_identity"] = calibration["library_identity"]
     if calibration["library_identity"]["library_sha256"] != protocol["library_sha256"]:
@@ -243,6 +259,20 @@ def _validate_bundle_protocol(bundle, protocol, calibration):
         or model.element_constants is None
     ):
         raise ValueError("comparator actual head capacity differs from protocol")
+
+
+def _validate_comparator_head(bundle, protocol, calibration, route):
+    _validate_bundle_protocol(bundle, protocol, calibration)
+    expected_constants = torch.zeros_like(bundle.model.element_constants)
+    for key, value in calibration["offsets_hartree"].items():
+        expected_constants[int(key)] = value
+    if not torch.equal(bundle.model.element_constants.detach(), expected_constants):
+        raise ValueError("comparator initial calibration was changed or counted twice")
+    if route == "geometry" and any(
+        bool(parameter.detach().count_nonzero())
+        for parameter in bundle.model.electronic_encoder.parameters()
+    ):
+        raise ValueError("geometry comparator has an active electronic encoder")
 
 
 def _wrap_artifacts(directory, *, route, seed, protocol_hash, counts):
@@ -296,26 +326,14 @@ def load_comparator(
         raise ValueError("comparator head hash mismatch")
     bundle = load_radial_inference_bundle(directory / "head")
     calibration = payload["calibration"]
-    dataset = load_reference_dataset(
-        protocol["training"]["manifest"], require_energy=True
-    )
+    dataset = _load_protocol_dataset(protocol)
     frames, _ = select_frames(dataset, partition="test", splits=protocol["splits"])
     _validate_protocol_calibration(calibration, protocol, dataset, frames)
-    _validate_bundle_protocol(bundle, protocol, calibration)
+    _validate_comparator_head(bundle, protocol, calibration, payload["route"])
     if bundle.config.library_identity != calibration["library_identity"]:
         raise ValueError("comparator calibration/library identity mismatch")
     if dict(bundle.config.scc_settings) != calibration["scc_settings"]:
         raise ValueError("comparator calibration/SCC settings mismatch")
-    expected_constants = torch.zeros_like(bundle.model.element_constants)
-    for key, value in calibration["offsets_hartree"].items():
-        expected_constants[int(key)] = value
-    if not torch.equal(bundle.model.element_constants.detach(), expected_constants):
-        raise ValueError("comparator initial calibration was changed or counted twice")
-    if payload["route"] == "geometry" and any(
-        bool(parameter.detach().count_nonzero())
-        for parameter in bundle.model.electronic_encoder.parameters()
-    ):
-        raise ValueError("geometry comparator has an active electronic encoder")
     return ComparatorBridge(bundle, library, payload["route"]), payload
 
 
@@ -737,12 +755,7 @@ def evaluate_experiment(directory):
     manifest = json.loads((directory / "experiment.json").read_text())
     if canonical_hash(protocol) != manifest["protocol_sha256"]:
         raise ValueError("fixed protocol hash mismatch")
-    data_path = protocol["training"]["manifest"]
-    if any(
-        protocol[key] != value for key, value in dataset_identity(data_path).items()
-    ):
-        raise ValueError("experiment dataset hash mismatch")
-    dataset = load_reference_dataset(data_path, require_energy=True)
+    dataset = _load_protocol_dataset(protocol)
     frames, _ = select_frames(dataset, partition="test", splits=protocol["splits"])
     expected = {frame.frame_id: frame for frame in frames}
     expected_runs = {(seed, route) for seed in protocol["seeds"] for route in ROUTES}
@@ -751,7 +764,15 @@ def evaluate_experiment(directory):
         raise ValueError("experiment must preserve every route/seed exactly once")
     records = {}
     calibration_identities = []
+    run_failures = []
     for entry in manifest["runs"]:
+        if entry.get("status") not in {"PASS", "FAIL"}:
+            raise ValueError("run requires explicit PASS/FAIL status")
+        if entry["status"] == "FAIL":
+            run_failures.append({
+                "seed": entry["seed"], "route": entry["route"],
+                "failure": entry.get("failure", "failed run without a reason"),
+            })
         root = directory / entry["directory"]
         path = root / "test-predictions.jsonl"
         if file_hash(path) != entry["predictions_sha256"]:
@@ -783,10 +804,11 @@ def evaluate_experiment(directory):
             calibration = json.loads((root / "initial_calibration.json").read_text())
             _validate_protocol_calibration(calibration, protocol, dataset, frames)
             calibration_identities.append(_calibration_identity(calibration))
-            _validate_bundle_protocol(
+            _validate_comparator_head(
                 load_radial_inference_bundle(root / "best" / "head"),
                 protocol,
                 calibration,
+                entry["route"],
             )
             if artifact["calibration"] != _calibration_identity(calibration):
                 raise ValueError("comparator calibration differs from training")
@@ -819,6 +841,8 @@ def evaluate_experiment(directory):
                 raise ValueError("prediction route/structure identity mismatch")
             if row["status"] not in {"PASS", "FAIL"}:
                 raise ValueError("prediction requires explicit PASS/FAIL status")
+            if entry["status"] == "FAIL" and row["status"] == "PASS":
+                raise ValueError("failed run cannot contain successful predictions")
             if row["status"] == "PASS" and any(
                 type(row.get(field)) not in (float, int)
                 or not math.isfinite(row[field])
@@ -1027,7 +1051,7 @@ def evaluate_experiment(directory):
     return {
         "format": "deepxtb.feedback_report",
         "version": 1,
-        "status": "PASS" if not failures else "INCOMPLETE",
+        "status": "PASS" if not failures and not run_failures else "INCOMPLETE",
         "protocol_sha256": manifest["protocol_sha256"],
         "common_success_ids": common,
         "test_group_count": len(groups),
@@ -1035,6 +1059,7 @@ def evaluate_experiment(directory):
         "seed_metrics": metrics,
         "initialization_variation": variation,
         "failures": failures,
+        "run_failures": run_failures,
         "feedback_effect": {
             "positive_means": "self_consistent_lower_MAE_than_frozen",
             "estimand": (
@@ -1052,6 +1077,7 @@ def evaluate_experiment(directory):
             "short fixed budget; prior pipeline results known"
         ),
         "costs": manifest["runs"],
+        "independent_baseline_cost": manifest["baselines"].get("cost"),
     }
 
 

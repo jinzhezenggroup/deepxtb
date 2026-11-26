@@ -256,6 +256,9 @@ def test_offline_group_bootstrap_recomputes_without_native(
     baseline = report["baseline_metrics"]
     assert baseline["raw"]["conditional"]["mae_hartree"] == pytest.approx(0.2)
     assert baseline["calibrated"]["conditional"]["mae_hartree"] == pytest.approx(0.15)
+    assert report["independent_baseline_cost"] == {
+        "native_scc_solves": 4, "scc_iterations": 16,
+    }
     effect = report["feedback_effect"]
     assert effect["group_mean_delta_hartree"] == pytest.approx({
         "test-molecule-a": 0.01, "test-molecule-b": 0.06,
@@ -300,6 +303,38 @@ def test_missing_learned_id_preserves_baseline_coverage(saved_experiment):
     assert report["baseline_metrics"]["calibrated"]["coverage"] == 1.0
     assert next(row for row in report["seed_metrics"] if row["seed"] == 11
                 and row["route"] == "geometry")["coverage"] == 0.75
+
+
+@pytest.mark.parametrize("status", ["FAIL", "RUNNING", "SKIP", None])
+def test_run_status_cannot_be_hidden_by_successful_prediction_rows(
+    saved_experiment, status,
+):
+    manifest = _read(saved_experiment / "experiment.json")
+    manifest["runs"][0].update(status=status, failure="interrupted training")
+    _write(saved_experiment / "experiment.json", manifest)
+    with pytest.raises(ValueError, match="run|status|successful"):
+        experiment.evaluate_experiment(saved_experiment)
+
+
+def test_failed_run_reason_survives_offline_recomputation(saved_experiment):
+    manifest = _read(saved_experiment / "experiment.json")
+    entry = manifest["runs"][0]
+    entry.update(status="FAIL", failure="nonfinite training gradient")
+    prediction_path = saved_experiment / entry["directory"] / "test-predictions.jsonl"
+    rows = _jsonl(prediction_path)
+    for row in rows:
+        row.update(status="FAIL", energy_hartree=None, failure="training failed")
+    _write_jsonl(prediction_path, rows)
+    entry["predictions_sha256"] = file_hash(prediction_path)
+    _write(saved_experiment / "experiment.json", manifest)
+    report = experiment.evaluate_experiment(saved_experiment)
+    assert report["status"] == "INCOMPLETE"
+    assert report["run_failures"] == [{
+        "seed": entry["seed"], "route": entry["route"],
+        "failure": "nonfinite training gradient",
+    }]
+    assert report["baseline_metrics"]["raw"]["coverage"] == 1.0
+    assert report["common_success_ids"] == []
 
 
 def test_one_common_molecule_group_has_no_confidence_interval(saved_experiment):
@@ -465,6 +500,36 @@ def test_comparator_loader_preserves_route_and_frozen_calibration(
     assert len(observed) == 1
 
 
+@pytest.mark.parametrize("mutation", ["manifest_bytes", "coordinates"])
+def test_comparator_predict_rejects_changed_dataset_before_native_loading(
+    saved_experiment, monkeypatch, mutation,
+):
+    protocol = _read(saved_experiment / "protocol.json")
+    manifest_path = Path(protocol["training"]["manifest"])
+    if mutation == "manifest_bytes":
+        manifest_path.write_text(manifest_path.read_text() + "\n")
+    else:
+        manifest = _read(manifest_path)
+        frame = next(record for record in manifest["records"]
+                     if record["frame_id"] == "test-a0")
+        array_path = manifest_path.parent / frame["arrays"]
+        with np.load(array_path, allow_pickle=False) as stored:
+            arrays = {name: stored[name].copy() for name in stored.files}
+        arrays["positions"][1, 0] += 0.2
+        np.savez_compressed(array_path, **arrays)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("changed protocol data must fail before native loading")
+
+    monkeypatch.setattr(experiment, "ComparatorBridge", forbidden)
+    with pytest.raises(ValueError, match="dataset hash"):
+        experiment.load_comparator(
+            saved_experiment / "11-frozen" / "best", library="unused-native",
+            protocol_hash=canonical_hash(protocol), protocol=protocol,
+            expected_route="frozen",
+        )
+
+
 def test_relative_energy_requires_the_same_reference_anchor():
     frames = [
         _frame("anchor", "same-molecule", 0),
@@ -550,6 +615,51 @@ def test_rewrapped_incompatible_bundle_cannot_claim_matched_protocol(
             directory, library="unused-native", protocol_hash=canonical_hash(protocol),
             protocol=protocol, expected_route="frozen",
         )
+
+
+@pytest.mark.parametrize("mutation", ["constants", "geometry_encoder"])
+def test_offline_checks_actual_comparator_head_semantics(saved_experiment, mutation):
+    manifest = _read(saved_experiment / "experiment.json")
+    entry = manifest["runs"][0]
+    root = saved_experiment / entry["directory"]
+    bundle = load_radial_inference_bundle(root / "best" / "head")
+    with torch.no_grad():
+        if mutation == "constants":
+            bundle.model.element_constants[1] += 0.1
+        else:
+            next(bundle.model.electronic_encoder.parameters()).fill_(0.1)
+    save_radial_inference_bundle(
+        bundle.model, root / "best" / "head", config=bundle.config,
+    )
+    artifact_path = root / "best" / "route.json"
+    artifact = _read(artifact_path)
+    artifact["head_sha256"] = experiment._head_hash(root / "best" / "head")
+    _write(artifact_path, artifact)
+    entry.update(
+        model_sha256=artifact["head_sha256"], artifact_sha256=canonical_hash(artifact),
+    )
+    _write(saved_experiment / "experiment.json", manifest)
+    with pytest.raises(ValueError, match="calibration|active electronic"):
+        experiment.evaluate_experiment(saved_experiment)
+
+
+def test_unfitted_calibration_cannot_bypass_protocol_validation(saved_experiment):
+    manifest = _read(saved_experiment / "experiment.json")
+    entry = manifest["runs"][0]
+    root = saved_experiment / entry["directory"]
+    calibration_path = root / "initial_calibration.json"
+    calibration = _read(calibration_path)
+    calibration.update(fitted=False, offsets_hartree={})
+    _write(calibration_path, calibration)
+    entry["initial_calibration.json_sha256"] = file_hash(calibration_path)
+    artifact_path = root / "best" / "route.json"
+    artifact = _read(artifact_path)
+    artifact["calibration"] = copy.deepcopy(calibration)
+    _write(artifact_path, artifact)
+    entry["artifact_sha256"] = canonical_hash(artifact)
+    _write(saved_experiment / "experiment.json", manifest)
+    with pytest.raises(ValueError, match="require fitted initial calibration"):
+        experiment.evaluate_experiment(saved_experiment)
 
 
 def test_feedback_offline_requires_genuine_no_feedback_markers(saved_experiment):
