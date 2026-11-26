@@ -200,7 +200,8 @@ def test_native_smooth_bundle_fresh_process(tmp_path, native_cpu_library):
     save_radial_inference_bundle(model, tmp_path, config=config)
     loaded = load_radial_inference_bundle(tmp_path)
     loaded_potentials, _ = _capture_callback_potentials(loaded.model)
-    actual = loaded.self_consistent(structure, library_path=native_cpu_library)
+    with torch.no_grad():
+        actual = loaded.self_consistent(structure, library_path=native_cpu_library)
     assert abs(actual.metadata["correction_energy"]) > 1e-6
     assert actual.metadata["scc_converged"]
     torch.testing.assert_close(actual.energy, expected.energy, atol=1e-11, rtol=0)
