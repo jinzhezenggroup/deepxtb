@@ -12,23 +12,26 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
 import torch
 
+from .descriptor import PDMDescriptorConfig
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import CorrectionResult, DeepXTBDPA4Model
+from .native_config import inspect_native_library
+from .scc_settings import SCCSettings, temperature_in_hartree
 from .state import ChargeSpinCondition
 
 _FORMAT = "deepxtb.radial_cpu_inference"
-_VERSION = 1
+_VERSION = 2
 _METADATA_NAME = "metadata.json"
 _WEIGHTS_NAME = "weights.npz"
 _DESCRIPTOR_ID = "pdm-spectrum-v1"
-_PROJECTION_IDS = frozenset({"native-shell-v1"})
+_PROJECTION_IDS = frozenset({"native-shell-v1", "native-shell-active-ao-v2"})
 _PROJECTION_PARAMETER_KEYS = frozenset({"shell_sizes"})
 _MAX_N_RADIAL = 256
 _MAX_PROJECTION_SHELLS = 64
@@ -48,6 +51,9 @@ _REQUIRED_SCC_KEYS = frozenset(
         "charge_tolerance",
         "energy_tolerance",
     }
+)
+_OPTIONAL_SCC_KEYS = frozenset(
+    {"cpu_threads", "electronic_temperature_unit", "energy_kind"}
 )
 _MODEL_INIT_KEYS = frozenset(
     {
@@ -124,6 +130,7 @@ class RadialInferenceConfig:
     scc_settings: Mapping[str, str | int | float | bool]
     library_identity: Mapping[str, str]
     native_backend: str = "cpu"
+    descriptor_parameters: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate the serialized capability boundary."""
@@ -134,13 +141,45 @@ class RadialInferenceConfig:
         cutoff = _finite_float(self.cutoff, name="cutoff")
         if cutoff <= 0.0:
             raise ValueError("cutoff must be positive")
-        if self.descriptor_id != _DESCRIPTOR_ID:
+        if self.descriptor_id not in {
+            _DESCRIPTOR_ID, "pdm-smooth-trace-v1", "pdm-smooth-trace-v2"
+        }:
             raise ValueError(
                 f"unsupported descriptor_id: {self.descriptor_id!r}; "
                 f"expected {_DESCRIPTOR_ID!r}"
             )
         if self.projection_id not in _PROJECTION_IDS:
             raise ValueError(f"unsupported projection_id: {self.projection_id!r}")
+        if not isinstance(self.descriptor_parameters, Mapping):
+            raise ValueError("descriptor_parameters must be an object")
+        descriptor_parameters = dict(self.descriptor_parameters)
+        if self.descriptor_id == _DESCRIPTOR_ID:
+            if descriptor_parameters:
+                raise ValueError("spectrum descriptor_parameters must be empty")
+            descriptor_config = PDMDescriptorConfig(projection_id=self.projection_id)
+        else:
+            if set(descriptor_parameters) != {"scale", "charge_orders", "spin_orders"}:
+                raise ValueError(
+                    "smooth descriptor_parameters require scale and orders"
+                )
+            scale = _finite_float(
+                descriptor_parameters["scale"], name="descriptor scale"
+            )
+            for key in ("charge_orders", "spin_orders"):
+                orders = descriptor_parameters[key]
+                if not isinstance(orders, (list, tuple)) or not 1 <= len(orders) <= 32:
+                    raise ValueError(f"descriptor {key} must contain 1 to 32 orders")
+                descriptor_parameters[key] = [
+                    _positive_int(value, name=f"descriptor {key}", maximum=32)
+                    for value in orders
+                ]
+            descriptor_config = PDMDescriptorConfig(
+                mode="smooth_trace", descriptor_id=self.descriptor_id,
+                projection_id=self.projection_id, scale=scale,
+                charge_orders=tuple(descriptor_parameters["charge_orders"]),
+                spin_orders=tuple(descriptor_parameters["spin_orders"]),
+            )
+            descriptor_parameters["scale"] = scale
         parameters = dict(self.projection_parameters)
         if set(parameters) != _PROJECTION_PARAMETER_KEYS:
             missing = sorted(_PROJECTION_PARAMETER_KEYS - set(parameters))
@@ -214,9 +253,11 @@ class RadialInferenceConfig:
             raise ValueError("supported_states must be sorted and unique")
 
         settings = dict(self.scc_settings)
-        if set(settings) != _REQUIRED_SCC_KEYS:
+        if not _REQUIRED_SCC_KEYS <= set(settings) or (
+            set(settings) - _REQUIRED_SCC_KEYS - _OPTIONAL_SCC_KEYS
+        ):
             missing = sorted(_REQUIRED_SCC_KEYS - set(settings))
-            extra = sorted(set(settings) - _REQUIRED_SCC_KEYS)
+            extra = sorted(set(settings) - _REQUIRED_SCC_KEYS - _OPTIONAL_SCC_KEYS)
             details = []
             if missing:
                 details.append(f"missing {missing}")
@@ -240,6 +281,22 @@ class RadialInferenceConfig:
                 raise ValueError(f"scc_settings.{key} must be positive")
         for key, value in settings.items():
             _json_scalar(value, name=f"scc_settings.{key}")
+        settings.setdefault("cpu_threads", 1)
+        settings.setdefault("electronic_temperature_unit", "hartree")
+        resolved = SCCSettings(
+            cpu_threads=settings["cpu_threads"],
+            method=settings["method"],
+            max_scc_iterations=settings["max_scc_iterations"],
+            charge_tolerance=settings["charge_tolerance"],
+            energy_tolerance=settings["energy_tolerance"],
+            electronic_temperature=temperature_in_hartree(
+                settings["electronic_temperature"],
+                settings["electronic_temperature_unit"],
+            ),
+        )
+        if settings.get("energy_kind", resolved.energy_kind) != resolved.energy_kind:
+            raise ValueError("scc_settings.energy_kind disagrees with temperature")
+        settings["energy_kind"] = resolved.energy_kind
 
         identity = dict(self.library_identity)
         if not isinstance(identity.get("name"), str) or not identity["name"]:
@@ -252,6 +309,13 @@ class RadialInferenceConfig:
             )
         if any(not isinstance(value, str) or not value for value in identity.values()):
             raise ValueError("library_identity values must be nonempty strings")
+        if "library_sha256" in identity and (
+            len(identity["library_sha256"]) != 64
+            or any(c not in "0123456789abcdef" for c in identity["library_sha256"])
+        ):
+            raise ValueError(
+                "library_identity.library_sha256 must be a SHA-256 hex digest"
+            )
 
         object.__setattr__(self, "n_radial", n_radial)
         object.__setattr__(self, "cutoff", cutoff)
@@ -262,6 +326,10 @@ class RadialInferenceConfig:
         object.__setattr__(self, "supported_states", states)
         object.__setattr__(self, "scc_settings", settings)
         object.__setattr__(self, "library_identity", identity)
+        object.__setattr__(self, "descriptor_parameters", descriptor_parameters)
+        # Constructing the descriptor above validates identity pairs even when
+        # their feature dimensions happen to agree.
+        assert descriptor_config.descriptor_id == self.descriptor_id
 
     def as_dict(self) -> dict[str, object]:
         """Return JSON-compatible configuration metadata."""
@@ -281,6 +349,7 @@ class RadialInferenceConfig:
             "scc_settings": dict(self.scc_settings),
             "library_identity": dict(self.library_identity),
             "native_backend": self.native_backend,
+            "descriptor_parameters": dict(self.descriptor_parameters),
         }
 
     @property
@@ -293,7 +362,18 @@ class RadialInferenceConfig:
     def electronic_dim(self) -> int:
         """Return the fused charge+spin descriptor width for this projection."""
 
-        return 2 * sum(self.projection_shell_sizes)
+        return self.descriptor_config.expected_width(self.projection_shell_sizes)
+
+    @property
+    def descriptor_config(self) -> PDMDescriptorConfig:
+        """Reconstruct the exact built-in representation; never infer from width."""
+
+        return PDMDescriptorConfig(
+            mode="spectrum" if self.descriptor_id == _DESCRIPTOR_ID else "smooth_trace",
+            descriptor_id=self.descriptor_id,
+            projection_id=self.projection_id,
+            **self.descriptor_parameters,
+        )
 
     @classmethod
     def from_dict(cls, payload: object) -> "RadialInferenceConfig":
@@ -315,7 +395,7 @@ class RadialInferenceConfig:
             "library_identity",
             "native_backend",
         }
-        if set(payload) != required:
+        if set(payload) != required | {"descriptor_parameters"}:
             raise ValueError("bundle configuration has missing or unknown fields")
         numbers = payload["supported_atomic_numbers"]
         states = payload["supported_states"]
@@ -351,6 +431,7 @@ class RadialInferenceConfig:
             scc_settings=settings,
             library_identity=identity,
             native_backend=payload["native_backend"],
+            descriptor_parameters=payload["descriptor_parameters"],
         )
 
 
@@ -360,6 +441,90 @@ class RadialInferenceBundle:
 
     model: DeepXTBDPA4Model
     config: RadialInferenceConfig
+
+    def make_bridge(self, *, library_path: str | Path):
+        """Build the declared CPU SCC adapter using an explicitly selected library.
+
+        A matching file hash and the native ABI preflight are required. Legacy
+        feature-only bundles lacking a hash remain readable, but cannot silently
+        acquire a native deployment contract.
+        """
+
+        from .native_bridge import NativeSCCBridge
+
+        expected_hash = self.config.library_identity.get("library_sha256")
+        if expected_hash is None:
+            raise ValueError(
+                "native inference requires library_identity.library_sha256"
+            )
+        report = inspect_native_library(library_path, kind="cpu")
+        if not report.usable:
+            raise ValueError(report.describe_failure())
+        if report.library_sha256 != expected_hash:
+            raise ValueError("native library SHA-256 differs from the inference bundle")
+        if len(self.config.projection_shell_sizes) != 1:
+            raise ValueError(
+                "native SCC reconstruction requires one native-shell matrix"
+            )
+        if (
+            self.model.descriptor_config.to_dict()
+            != self.config.descriptor_config.to_dict()
+        ):
+            raise ValueError("model descriptor configuration differs from the bundle")
+        if next(self.model.parameters()).device.type != "cpu":
+            raise ValueError("radial CPU bundles require model parameters on CPU")
+        settings = dict(self.config.scc_settings)
+        settings.pop("method")  # Validated GFN2-xTB; no alternate native method.
+        return NativeSCCBridge(
+            self.model,
+            library_path=library_path,
+            native_backend="cpu",
+            n_radial=self.config.n_radial,
+            geometry_builder=self.geometry_features,
+            projection_mode="native-shell",
+            projection_width=self.config.projection_shell_sizes[0],
+            **settings,
+        )
+
+    def validate_structure(self, structure) -> None:
+        """Reject elements/states outside the bundle before invoking native SCC."""
+
+        from .backend import StructureInput
+
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be a StructureInput")
+        self._validate_condition(structure.condition)
+        if any(
+            int(number) not in self.config.supported_atomic_numbers
+            for number in structure.atomic_numbers
+        ):
+            raise ValueError(
+                "atomic_numbers contain an element outside the bundle domain"
+            )
+
+    def self_consistent(
+        self, structure, *, library_path: str | Path, request_forces: bool = False
+    ):
+        """Evaluate the saved zero-temperature SCC model with fresh native state.
+
+        Energy-only inference uses the verified first-parameter surrogate's
+        numerical value. Its graph is not a general state derivative. Forces
+        require the separately validated force deployment contract.
+        """
+
+        from .backend import XTBloomBackend
+
+        self.validate_structure(structure)
+        if request_forces:
+            raise ValueError("this inference bundle currently supports energy-only SCC")
+        bridge = self.make_bridge(library_path=library_path)
+        try:
+            return bridge.self_consistent_torch(
+                structure, correction_model=self.model,
+                backend=XTBloomBackend(sc_bridge=bridge), request_forces=False,
+            )
+        finally:
+            bridge.close()
 
     def _validate_condition(
         self, condition: ChargeSpinCondition | torch.Tensor
@@ -520,6 +685,7 @@ class RadialInferenceBundle:
         condition: ChargeSpinCondition | torch.Tensor,
         *,
         atom_mask: torch.Tensor | None = None,
+        descriptor_id: str | None = None,
     ) -> torch.Tensor:
         """Predict correction energy from explicit electronic features."""
 
@@ -533,6 +699,7 @@ class RadialInferenceBundle:
             atomic_numbers,
             condition,
             atom_mask=atom_mask,
+            descriptor_id=descriptor_id,
         )
 
     def correction_from_density(
@@ -547,6 +714,7 @@ class RadialInferenceBundle:
         atom_mask: torch.Tensor | None = None,
         create_graph: bool = False,
         detach_density: bool = True,
+        active_ao_counts: Sequence[int] | None = None,
     ) -> CorrectionResult:
         """Return correction energy and AO potentials using the declared PDM."""
 
@@ -572,6 +740,7 @@ class RadialInferenceBundle:
             atom_mask=atom_mask,
             create_graph=create_graph,
             detach_density=detach_density,
+            active_ao_counts=active_ao_counts,
         )
 
 
@@ -646,6 +815,10 @@ def save_radial_inference_bundle(
         raise ValueError("model descriptor_id does not match the bundle configuration")
     if model.descriptor_config.projection_id != config.projection_id:
         raise ValueError("model projection_id does not match the bundle configuration")
+    if model.descriptor_config.to_dict() != config.descriptor_config.to_dict():
+        raise ValueError(
+            "model descriptor parameters do not match the bundle configuration"
+        )
     if model.geometry_dim != radial_feature_dim(config.n_radial):
         raise ValueError(
             "model.geometry_dim does not match the configured radial feature width"
@@ -749,6 +922,7 @@ def _load_model(
         "max_atomic_number": max_atomic_number,
         "output_scale": output_scale,
         "fit_element_constants": fit_element_constants,
+        "descriptor_config": config.descriptor_config,
     }
     try:
         model = DeepXTBDPA4Model(**normalized_init_args)
@@ -841,10 +1015,20 @@ def load_radial_inference_bundle(
     }:
         raise ValueError("bundle metadata has missing or unknown fields")
     if metadata["format"] != _FORMAT or (
-        type(metadata["version"]) is not int or metadata["version"] != _VERSION
+        type(metadata["version"]) is not int or metadata["version"] not in {1, _VERSION}
     ):
         raise ValueError("unsupported radial inference bundle format")
-    config = RadialInferenceConfig.from_dict(metadata["config"])
+    config_payload = metadata["config"]
+    if metadata["version"] == 1:
+        if (
+            not isinstance(config_payload, dict)
+            or "descriptor_parameters" in config_payload
+        ):
+            raise ValueError("invalid legacy bundle configuration")
+        if config_payload.get("descriptor_id") != _DESCRIPTOR_ID:
+            raise ValueError("legacy version 1 bundles support only pdm-spectrum-v1")
+        config_payload = {**config_payload, "descriptor_parameters": {}}
+    config = RadialInferenceConfig.from_dict(config_payload)
     try:
         with np.load(target / _WEIGHTS_NAME, allow_pickle=False) as loaded_arrays:
             arrays = {
