@@ -331,7 +331,8 @@ def make_charge_spin_descriptor(
             )
         counts = tuple(int(count) for count in active_ao_counts)
         count_tensor = torch.as_tensor(counts, device=overlap.device, dtype=torch.long)
-        active = torch.arange(padded_width, device=overlap.device) < count_tensor[:, None]
+        columns = torch.arange(padded_width, device=overlap.device)
+        active = columns < count_tensor[:, None]
         overlap_shells = (overlap.masked_fill(~active, 0.0),)
     elif active_ao_counts is not None:
         raise ValueError(f"{config.projection_id} does not accept active_ao_counts")

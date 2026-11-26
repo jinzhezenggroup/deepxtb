@@ -115,7 +115,8 @@ def test_mixed_ao_native_re_solved_derivatives(
             minus_r = solve(coordinates - step * coordinate_direction)
             force_fd = -float((plus_r.energy - minus_r.energy).detach()) / (2 * step)
             mixed_from_energy = -(
-                parameter_derivative(plus_r.energy) - parameter_derivative(minus_r.energy)
+                parameter_derivative(plus_r.energy)
+                - parameter_derivative(minus_r.energy)
             ) / (2 * step)
             try:
                 with torch.no_grad():
