@@ -125,7 +125,7 @@ print(fit.rms_before, fit.rms_after, fit.rank)
 `fit.rank` 暴露组成数据是否足以唯一确定各元素偏置。
 
 预计算特征可用于预训练和诊断。端到端 SCC 训练的命令示例见下文
-[配置化 CPU 能量训练](#configuration-driven-cpu-energy-training)。原生 bridge 在每轮
+[配置化能量训练](#configuration-driven-energy-training)。原生 bridge 在每轮
 SCC 调用 NN，并将收敛后的完整校正能量连接回 PyTorch。
 
 `self_consistent_torch` 返回的能量数值与 xTBloom native corrected SCC 结果相同，
@@ -343,9 +343,11 @@ build the layout separately for each member.
 
 The original `native-shell-v1` / `pdm-smooth-trace-v1` keeps its uniform-width
 normalization and rejects mixed AO counts and storage padding in native SCC.
-The V2 bridge requires CPU SCC and CPU model tensors, and the CUDA device
-evaluator rejects either smooth descriptor. This experimental reference does
-not establish analytic force training, full DPA4, or CUDA capability.
+The V2 bridge requires CPU SCC, with CPU model tensors or an FP64 CUDA NN for
+the energy-training route described below. GPU force training is rejected
+pending separate derivative acceptance. The CUDA device evaluator rejects
+either smooth descriptor. This experimental reference does
+not establish analytic force training, full DPA4, or native CUDA SCC capability.
 
 The version 2 safe radial inference bundle preserves this smooth configuration
 and rejects mismatched projection identities, scales or power orders even when
@@ -403,23 +405,28 @@ This interface is energy-only. Force prediction, DPA4, CUDA deployment and
 broad accuracy or novelty claims remain outside its validated scope. The small
 SPICE held-out split is a pipeline check; negative outcomes are retained.
 
-## Configuration-driven CPU energy training
+## Configuration-driven energy training
 
 The experimental radial/smooth reference has one training command with an
 energy-only default and explicit optional force supervision.
 It consumes DATA01 total labels in Hartree and structures in bohr, restricted to
-zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB. The declared element
-and charge/multiplicity domain is checked before a solve.
+zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB SCC. NN placement is
+configured separately from SCC placement. Formal energy training requires a
+CUDA FP64 NN; explicit CPU execution remains a reference/diagnostic route. The
+declared element and charge/multiplicity domain is checked before a solve.
 
 ```bash
 uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
 uv run --locked python -m deepxtb.train_cli --help
+CUBLAS_WORKSPACE_CONFIG=:4096:8 uv run --locked python -m deepxtb.train_cli examples/spice_energy_gpu.json \
+  --library /path/to/cpu/libxtbloom.so --output outputs/gpu-energy-run
+# Explicit CPU reference:
 uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
   --library /path/to/cpu/libxtbloom.so --output outputs/energy-run
 ```
 
 Run these commands in the applicable compute allocation. Paths inside the JSON
-resolve relative to that JSON file. The example freezes all 32 reference frames
+resolve relative to that JSON file. Both energy examples freeze all 32 reference frames
 and their molecule-grouped train/validation/test partition before native SCC is
 run; it uses two epochs, a seeded hidden width of eight, and four structures per
 serial-ragged batch. The objective averages squared total-energy errors over
@@ -446,6 +453,23 @@ baseline solve per training frame. The example plans 112 native solves, with
 no force stencils. Metrics distinguish these counts from frame evaluations and
 report a measured epoch-cost estimate.
 
+`execution={"nn_device":"cuda","scc_backend":"cpu"}` requests the GPU NN
+route; `cuda:N` selects a visible CUDA index. Omitting `execution` also requires
+CUDA. A missing GPU or unsupported configuration fails before native work or
+updates, without CPU fallback. CPU reference configs explicitly set
+`nn_device="cpu"`. Resolved configs record requested and actual NN/SCC devices;
+run identity additionally records precision, GPU and PyTorch/CUDA information.
+The training loop checks the device of active gradients before each update.
+
+GPU energy training uses the same radial/smooth V2 active-AO representation,
+not the native CUDA device evaluator. Its bounded domain is H/C/N/O neutral
+singlets. The safe `best`/`last` bundles remain CPU inference artifacts, exported
+from separate CPU copies of the GPU-trained weights. GPU bundle reconstruction,
+GPU prediction and energy/force or force-only GPU training remain under
+[issue #116](https://github.com/jinzhezenggroup/deepxtb/issues/116), Slice C.
+See [GPU energy validation](docs/gpu-energy-validation.md) for required gates,
+numerical tolerances, evidence and remaining limits.
+
 To repeat a run with the same data and frozen splits, pass its saved
 `resolved_config.json` to the same command with a new output directory. The
 resolved configuration accepts explicit inline split IDs and does not require
@@ -456,7 +480,7 @@ records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
 only after all epochs complete, so a later failed epoch cannot leave a previous
 checkpoint looking like a successful run. Validation retains the local
 autograd needed to construct the NN potential and performs no optimizer step.
-This command does not provide CUDA/DPA4 training, exact
+This command does not provide native CUDA SCC or DPA4 training, exact
 optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
 its declared tiny domain.
 

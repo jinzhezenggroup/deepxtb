@@ -1,4 +1,4 @@
-"""Configuration-driven CPU SCC energy and optional force training.
+"""Configuration-driven GPU NN / CPU SCC energy training and CPU references.
 
 Run ``python -m deepxtb.train_cli --help``. This bounded reference command
 uses the existing checked serial-ragged training step and safe radial bundle;
@@ -115,6 +115,69 @@ def _path(value: object, parent: Path, name: str) -> Path:
     return (parent / value).resolve()
 
 
+def _execution(value: object, *, force_active: bool) -> tuple[torch.device, dict]:
+    """Resolve an explicit NN route; never turn an unavailable GPU into CPU.
+
+    Recorded actual fields are observational: replay resolves the request again
+    on its current host rather than trusting hardware information in a saved run.
+    """
+    if not isinstance(value, dict) or not {
+        "nn_device", "scc_backend"
+    } <= set(value) or set(value) - {
+        "nn_device", "scc_backend", "actual_nn_device", "actual_scc_backend"
+    }:
+        raise ValueError("execution requires nn_device and scc_backend")
+    requested = value["nn_device"]
+    if not isinstance(requested, str):
+        raise ValueError("execution.nn_device must be cpu, cuda, or cuda:N")
+    try:
+        device = torch.device(requested)
+    except (RuntimeError, ValueError) as error:
+        raise ValueError("execution.nn_device must be cpu, cuda, or cuda:N") from error
+    if device.type not in {"cpu", "cuda"} or (
+        device.type == "cpu" and device.index is not None
+    ):
+        raise ValueError("execution.nn_device must be cpu, cuda, or cuda:N")
+    if value["scc_backend"] != "cpu":
+        raise ValueError("training execution.scc_backend currently requires cpu")
+    if device.type == "cuda" and force_active:
+        raise ValueError(
+            "GPU force training is unsupported pending issue #116 Slice C; "
+            "use an energy-only GPU objective or the explicit CPU reference"
+        )
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("CUDA NN training requested but CUDA is unavailable")
+        index = torch.cuda.current_device() if device.index is None else device.index
+        if index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA NN device index is unavailable: {index}")
+        device = torch.device("cuda", index)
+    return device, {
+        "nn_device": requested, "scc_backend": "cpu",
+        "actual_nn_device": str(device), "actual_scc_backend": "cpu",
+    }
+
+
+def _execution_identity(device: torch.device, execution: dict) -> dict:
+    result = {
+        **execution,
+        "route": "gpu_nn_cpu_scc" if device.type == "cuda" else "cpu_reference",
+        "precision": "float64", "torch_cuda": torch.version.cuda,
+        "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+        "artifact_nn_device": "cpu",
+    }
+    if device.type == "cuda":
+        properties = torch.cuda.get_device_properties(device)
+        result["gpu"] = {
+            "name": properties.name,
+            "compute_capability": [properties.major, properties.minor],
+            "total_memory_bytes": properties.total_memory,
+        }
+    else:
+        result["gpu"] = None
+    return result
+
+
 def _validated_splits(dataset: ReferenceDataset, raw: object) -> dict[str, list[str]]:
     splits = _keys(raw, {"train", "validation", "test"}, "splits")
     by_id = {frame.frame_id: frame for frame in dataset}
@@ -192,7 +255,15 @@ def _structure(frame: ReferenceFrame) -> StructureInput:
     )
 
 
-def _check_result(metadata: dict, frame: ReferenceFrame) -> None:
+def _check_result(
+    metadata: dict, frame: ReferenceFrame, *, nn_device: torch.device | None = None
+) -> None:
+    """Check SCC evidence and, when training, the expected execution route.
+
+    Offline feedback evaluation reuses this SCC contract for historical records
+    that predate device metadata. The trainer always supplies its actual model
+    device, so new optimizer updates also require explicit execution evidence.
+    """
     _require_strict_scc_metadata(
         metadata, member=frame.frame_id, consumer="CPU energy trainer"
     )
@@ -210,6 +281,12 @@ def _check_result(metadata: dict, frame: ReferenceFrame) -> None:
     ):
         raise ValueError(f"{frame.frame_id}: incompatible SCC energy/temperature")
     _integer(metadata.get("scc_iterations"), "scc_iterations")
+    if nn_device is not None and (
+        metadata.get("scc_backend") != "cpu"
+        or metadata.get("native_precision") != "float64"
+        or metadata.get("nn_device") != str(nn_device)
+    ):
+        raise ValueError(f"{frame.frame_id}: incompatible actual NN/SCC execution")
 
 
 def _solve_record(metadata: dict, frame: ReferenceFrame, objective: dict) -> dict:
@@ -236,6 +313,9 @@ def _solve_record(metadata: dict, frame: ReferenceFrame, objective: dict) -> dic
                 raise ValueError(f"{frame.frame_id}: invalid actual SCC count {key}")
     return {
         **{key: metadata.get(key, value) for key, value in expected.items()},
+        "nn_device": metadata["nn_device"],
+        "scc_backend": metadata["scc_backend"],
+        "native_precision": metadata["native_precision"],
         "force_forward_mode": metadata.get("force_forward_mode", "none"),
         "force_parameter_gradient_mode": metadata.get(
             "force_parameter_gradient_mode", "none"
@@ -257,10 +337,18 @@ class _ObservedBatchBridge:
         started = time.perf_counter()
         result = self.bridge.self_consistent_torch_batch(*args, **kwargs)
         self.last_wall_seconds = time.perf_counter() - started
+        parameter = next(self.bridge.model.parameters())
+        if (
+            result.energies.device != parameter.device
+            or result.energies.dtype != parameter.dtype
+        ):
+            raise ValueError("SCC energy batch left the NN training device/precision")
         if len(result.metadata) != len(self.frames):
             raise ValueError("SCC batch returned incomplete member metadata")
         for frame, metadata in zip(self.frames, result.metadata, strict=True):
-            _check_result(metadata, frame)
+            _check_result(
+                metadata, frame, nn_device=next(self.bridge.model.parameters()).device
+            )
             self.records.append({
                 "frame_id": frame.frame_id,
                 "scc_iterations": int(metadata["scc_iterations"]),
@@ -287,7 +375,15 @@ def _validation(
                 _structure(frame), correction_model=model, backend=backend,
                 request_forces=force_active,
             )
-            _check_result(result.metadata, frame)
+            parameter = next(model.parameters())
+            if (
+                result.energy.device != parameter.device
+                or result.energy.dtype != parameter.dtype
+            ):
+                raise ValueError("validation SCC energy left the NN device/precision")
+            _check_result(
+                result.metadata, frame, nn_device=next(model.parameters()).device
+            )
             prediction = float(result.energy.detach().cpu())
             if not math.isfinite(prediction):
                 raise ValueError(f"{frame.frame_id}: nonfinite validation energy")
@@ -354,10 +450,13 @@ def run_training(
         isinstance(raw_config, dict)
         and raw_config.get("format") == "deepxtb.scc_training"
     )
+    optional_keys = {"execution"} if (
+        isinstance(raw_config, dict) and "execution" in raw_config
+    ) else set()
     config = _keys(raw_config, {
         "format", "version", "manifest", "splits", "inference", "head",
         "optimization", "calibration",
-    } | ({"objective"} if force_schema else set()), "training config")
+    } | ({"objective"} if force_schema else set()) | optional_keys, "training config")
     if (
         config["format"] not in {"deepxtb.energy_training", "deepxtb.scc_training"}
         or type(config["version"]) is not int or config["version"] != 1
@@ -365,6 +464,10 @@ def run_training(
         raise ValueError("unsupported SCC-training configuration version")
     objective = _objective(config)
     force_active = objective["force_weight"] > 0
+    device, execution = _execution(
+        config.get("execution", {"nn_device": "cuda", "scc_backend": "cpu"}),
+        force_active=force_active,
+    )
     head = _keys(config["head"], {
         "hidden_dim", "output_scale", "fit_element_constants",
     }, "head")
@@ -429,6 +532,16 @@ def run_training(
         "pdm-smooth-trace-v1", "pdm-smooth-trace-v2",
     }:
         raise ValueError("CPU energy training requires the smooth reference descriptor")
+    if device.type == "cuda" and (
+        inference_config.descriptor_id != "pdm-smooth-trace-v2"
+        or inference_config.projection_id != "native-shell-active-ao-v2"
+    ):
+        raise ValueError("GPU NN training requires smooth V2 / active-AO V2")
+    if device.type == "cuda" and (
+        not set(inference_config.supported_atomic_numbers) <= {1, 6, 7, 8}
+        or inference_config.supported_states != ((0, 1),)
+    ):
+        raise ValueError("GPU NN training supports only HCNO neutral-singlet models")
     for frame in dataset:
         if frame.energy_kind != "total" or frame.electronic_temperature != 0.0:
             raise ValueError(
@@ -478,6 +591,7 @@ def run_training(
     resolved = {
         **config, "manifest": str(manifest), "splits": splits,
         "inference": inference_config.as_dict(),
+        "execution": execution,
         **({"objective": objective} if force_schema else {}),
     }
     run_identity = {
@@ -496,6 +610,7 @@ def run_training(
         "library_identity": dict(library_identity),
         "scc_settings": dict(inference_config.scc_settings),
         "derivative_mode": "parameter_gradient_surrogate",
+        "execution": _execution_identity(device, execution),
         "objective": {
             **objective,
             "energy_normalization": "mean_squared_total_energy_per_frame",
@@ -555,6 +670,12 @@ def run_training(
                 finite_difference_step=objective["finite_difference_step"],
             )
         )
+        # The artifact's constructor validates its existing CPU inference
+        # contract. Training then moves the same model referenced by the bridge;
+        # it does not reconstruct a different model or alter native SCC placement.
+        model.to(device=device)
+        if {parameter.device for parameter in model.parameters()} != {device}:
+            raise ValueError("model did not reach the requested NN training device")
         backend = XTBloomBackend(sc_bridge=bridge)
         stage = "training-only initial calibration"
         offsets: dict[str, float] = {}
@@ -606,6 +727,26 @@ def run_training(
             "scc_settings": dict(inference_config.scc_settings), **identities,
         })
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+        history["training_device_evidence"] = {
+            "parameter_devices": sorted({str(p.device) for p in model.parameters()}),
+            "gradient_devices": [], "checked_optimizer_steps": 0,
+            "active_gradient_parameters": 0,
+        }
+
+        def check_update_device(_optimizer, _args, _kwargs):
+            active = [p for p in model.parameters() if p.grad is not None]
+            if not active or any(
+                p.device != device or p.grad.device != device for p in active
+            ):
+                raise ValueError(
+                    "active NN parameters/gradients left the training device"
+                )
+            evidence = history["training_device_evidence"]
+            evidence["gradient_devices"] = sorted({str(p.grad.device) for p in active})
+            evidence["active_gradient_parameters"] = len(active)
+            evidence["checked_optimizer_steps"] += 1
+
+        optimizer.register_step_pre_hook(check_update_device)
         observed = _ObservedBatchBridge(bridge, objective)
         generator = np.random.default_rng(seed)
         best_rmse = math.inf
@@ -685,16 +826,23 @@ def run_training(
             _write_json(output / "metrics.json", history)
         history["parameter_changes_l2"] = {
             branch: math.sqrt(sum(
-                float((value.detach() - initial_parameters[name]).square().sum())
+                float((value.detach().cpu() - initial_parameters[name]).square().sum())
                 for name, value in model.named_parameters() if name.startswith(branch)
             )) for branch in ("electronic_encoder", "fitting", "geometry_encoder")
         }
         stage = "save completed best/last inference bundles"
         # No successful-looking bundles are emitted after an SCC/update failure.
-        save_radial_inference_bundle(model, output / "last", config=inference_config)
+        # The current safe format declares CPU inference. Export a CPU copy;
+        # keep the live training model and its optimizer tensors on their device.
+        artifact_model = copy.deepcopy(model).cpu()
+        save_radial_inference_bundle(
+            artifact_model, output / "last", config=inference_config
+        )
         assert best_state is not None
-        model.load_state_dict(best_state)
-        save_radial_inference_bundle(model, output / "best", config=inference_config)
+        artifact_model.load_state_dict(best_state)
+        save_radial_inference_bundle(
+            artifact_model, output / "best", config=inference_config
+        )
         history["status"] = "PASS"
         history["wall_seconds"] = time.perf_counter() - started_run
         history["best_validation_rmse_hartree"] = best_rmse

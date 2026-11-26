@@ -26,6 +26,12 @@ shell-major AO 顺序。公开的 `mode="sc"` 要求显式 `SCCBridge`。
 限定体系的数值验收。CUDA staging 与 device evaluator 源码属于实验路径，
 其推理、训练与历史 smoke 的具体范围见[原生能力与证据](docs/native-capabilities.md)。
 
+配置化能量训练将 NN 与 SCC 放置分别记录：正式路径使用 CUDA FP64 NN 和 CPU
+FP64 SCC，保留 radial/smooth V2 与 active-AO V2 的同一表示；显式 CPU NN 路径
+用于参考和诊断。GPU 能量导数与训练验收见[GPU 能量验证](docs/gpu-energy-validation.md)。
+GPU 力训练、GPU 制品重建和预测仍须完成 #116 Slice C，当前会拒绝 GPU 力目标。
+保存的 best/last 仍采用 CPU 安全推理格式，通过 GPU 权重的独立 CPU 副本导出。
+
 ## 电荷和自旋约定
 
 用户输入总电荷 `charge=Q` 和自选自旋多重度 `multiplicity=M`。后端映射为：

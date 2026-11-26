@@ -705,11 +705,15 @@ def test_global_calibration_must_match_every_learned_route(saved_experiment):
         experiment.evaluate_experiment(saved_experiment)
 
 
+@pytest.mark.parametrize("nn_device", [None, "cpu", "cuda"])
 def test_failed_training_preserves_all_routes_seeds_and_requested_ids(
-    saved_experiment, monkeypatch,
+    saved_experiment, monkeypatch, nn_device,
 ):
     protocol = _read(saved_experiment / "protocol.json")
     training = protocol["training"]
+    training.pop("execution", None)
+    if nn_device is not None:
+        training["execution"] = {"nn_device": nn_device, "scc_backend": "cpu"}
     training_path = saved_experiment / "training.json"
     _write(training_path, training)
     source_root = Path(__file__).resolve().parents[1]
@@ -736,6 +740,9 @@ def test_failed_training_preserves_all_routes_seeds_and_requested_ids(
 
     def fail_training(config_path, *, output, **kwargs):
         del kwargs
+        assert _read(Path(config_path))["execution"] == {
+            "nn_device": "cpu", "scc_backend": "cpu",
+        }
         seed = _read(Path(config_path))["optimization"]["seed"]
         attempted.append((seed, Path(output).name.split("-", 1)[1]))
         if len(attempted) == 1:
@@ -748,6 +755,11 @@ def test_failed_training_preserves_all_routes_seeds_and_requested_ids(
     monkeypatch.setattr(experiment, "run_training", fail_training)
     monkeypatch.setattr(experiment, "ComparatorBridge", forbidden_native)
     output = saved_experiment / "failed-study"
+    if nn_device == "cuda":
+        with pytest.raises(ValueError, match="requires CPU reference execution"):
+            experiment.run_experiment(config, library=library, output=output)
+        assert not attempted and not output.exists()
+        return
     report = experiment.run_experiment(config, library=library, output=output)
     assert set(attempted) == {
         (seed, route) for seed in SEEDS for route in experiment.ROUTES

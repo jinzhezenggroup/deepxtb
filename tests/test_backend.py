@@ -1165,7 +1165,7 @@ def test_diagnostic_singlepoint_exposes_finite_unconverged_state() -> None:
     assert "scc_converged=False" in result.metadata["scc_validation_error"]
 
 
-def test_mixed_ao_scc_rejects_model_moved_off_cpu() -> None:
+def test_mixed_ao_scc_rejects_model_moved_to_unsupported_device() -> None:
     bridge = _fake_native_bridge(_FakeNativeLibrary(2))
     config = PDMDescriptorConfig(
         mode="smooth_trace", projection_id="native-shell-active-ao-v2"
@@ -1174,7 +1174,7 @@ def test_mixed_ao_scc_rejects_model_moved_off_cpu() -> None:
     bridge.model = model
     model.to("meta")
 
-    with pytest.raises(ValueError, match="requires CPU native SCC and CPU model"):
+    with pytest.raises(ValueError, match="requires CPU or CUDA model tensors"):
         bridge.diagnostic_singlepoint(
             _validation_test_structure(), callback_enabled=True
         )

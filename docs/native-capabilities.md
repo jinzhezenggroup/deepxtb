@@ -1,7 +1,10 @@
 # Native SCC and force capabilities
 
 The validated reference is nonperiodic, zero-temperature GFN2-xTB with CPU
-FP64 SCC and a CPU FP64 radial model. The CPU reference build pins xTBloom
+FP64 SCC and a CPU FP64 radial model. The GPU energy reference uses the same
+CPU SCC with a CUDA FP64 radial/smooth V2 NN; its required numerical and training
+gates are documented in [GPU energy validation](gpu-energy-validation.md).
+The CPU reference build pins xTBloom
 `2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3` and checks the base C ABI v1.
 DeepXTB also needs the separate experimental external-energy extension from
 that source revision. Use a shared library built from source with the
@@ -15,14 +18,17 @@ extension exports. The upstream install excludes the extension header.
 | Bridge and model placement | Corrected SCC and representation | Forward forces | Training derivatives and status |
 | --- | --- | --- | --- |
 | `cpu`, CPU model | CPU SCC and PyTorch callback. The verified force reference uses built-in radial geometry and `pdm-smooth-trace-v2` with `native-shell-active-ao-v2`. CPU tests also cover the native-shell spectrum. | `native` uses the stationary native force plus the callback's geometry and projection derivatives. `finite_difference` differences full corrected SCC energies. | **Validated in the CPU reference domain.** The first energy parameter derivative uses the stationary converged-state surrogate. Force-loss backpropagation in both forward modes uses the complete-SCC difference graph, with six displaced corrected solves per atom. |
-| `cpu`, CUDA model | CPU SCC and a CUDA PyTorch callback. AO inputs move to the model device, and the potentials return to the host. | Same callback algorithms. The hybrid fixture requests a native forward force. | **Experimental.** The fixture checks CUDA tensors and backward connectivity through a joint loss. Numerical force and parameter derivatives for this hybrid configuration are unvalidated. |
+| `cpu`, CUDA FP64 smooth V2 model | CPU SCC and CUDA NN forward/backward/updates, with radial geometry and active-AO V2. Blocking transfers preserve the graph and own retained density snapshots. | GPU smooth V2 force training is rejected pending Slice C. | **Bounded energy reference.** Multi-step re-solved energy parameter derivatives and fixed-data energy training use the required GPU gates below. H/C/N/O neutral singlets only; CPU-safe artifact export. |
+| `cpu`, legacy CUDA spectrum model | CPU SCC and a CUDA PyTorch callback. AO inputs move to the model device, and the potentials return to the host. | Same callback algorithms. The historical hybrid fixture requests a native forward force. | **Experimental.** The fixture checks backward connectivity through a joint loss; numerical force derivatives for this configuration are unvalidated. |
 | `cuda-host-staged` | A CUDA context routes synchronous corrected SCC through its CPU cache when a host callback is installed. Its uncorrected baseline uses a separate CPU context from the same loaded library, with the same GFN2, FP64 and SCC settings. PyTorch can run on CPU or CUDA. Asynchronous callback enqueue is unsupported. | Same callback algorithms. | **Experimental.** The fixture exercises the energy graph. Force derivatives are unvalidated. A missing CPU reference context or failed baseline rejects the pair. |
 | `cuda-device` | Native CUDA SCC and device evaluator, with built-in radial geometry and diagonal native-shell projection. No Python callback in the SCC loop. | In `self_consistent`, `native` requests the device stationary force and `finite_difference` differences corrected CUDA SCC energies. The pinned native force code propagates overlap seeds through the integral reverse and adds explicit radial geometry derivatives. | **Experimental.** `device_training=True` enables native parameter-gradient download. The current force-training entry uses native analytic forward forces and a backward-only complete-SCC difference graph. It selects that forward path even when the bridge was constructed with `force_mode="finite_difference"`. There is no analytic mixed parameter-force derivative or current numerical certification for either CUDA force path. |
 
 The CPU callback accepts the legacy native-shell eigenspectrum, the fixed
 `deeptab` 108-function projection, and the smooth native-shell references with
 their matching configurations. Smooth V1 requires a uniform AO count. Smooth
-V2 uses each atom's active AO count and requires CPU SCC and CPU model tensors.
+V2 uses each atom's active AO count and requires CPU SCC. It accepts a CPU model
+or a homogeneous FP64 CUDA model for energy training. GPU force-loss derivatives
+remain unsupported pending #116 Slice C.
 The CUDA device evaluator uses diagonal projected charge and spin values.
 It rejects both smooth variants and custom geometry builders. Use
 `projection_mode="native-shell"` and set `electronic_dim` to twice the
@@ -90,7 +96,7 @@ build. It reports host staging, device SCC energy, analytic device force and
 finite parameter-gradient tensors. The public report lacks the CUDA library
 hash, exact run commands and independent force or mixed-derivative numerical
 comparisons for reproducing those results with this DeepXTB revision.
-Reproducible CUDA derivative certification is **UNAVAILABLE**.
+Reproducible native CUDA SCC derivative certification is **UNAVAILABLE**.
 [Upstream smoke record](https://github.com/jinzhezenggroup/xtbloom/pull/503) ·
 [Earlier DeepXTB integration smoke](https://github.com/jinzhezenggroup/deepxtb/issues/63#issuecomment-7166812625)
 
@@ -114,6 +120,21 @@ Set `DEEPXTB_XTBLOOM_CUDA_LIBRARY` for either CUDA context route. The doctor
 checks loadable symbols and the base ABI without running SCC. Configure both
 the selected library and CUDA runtime for the marked tests. A skipped test,
 successful ABI preflight or build alone provides no GPU runtime evidence.
+
+The smooth V2 GPU energy gate uses a CPU library and CUDA PyTorch, independently
+of either native CUDA context route:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 uv run --locked --no-sync pytest \
+  tests/test_smooth_gpu.py tests/test_mixed_ao_gpu.py tests/test_gpu_train_cli.py \
+  --require-native --native-library "$DEEPXTB_XTBLOOM_LIBRARY" -q -s
+```
+
+This gate checks independent smooth-trace identities, CPU/GPU parity,
+multi-step independently re-solved SCC energy derivatives, ragged retained
+graphs, strict failures, and actual GPU NN forward/backward/optimizer execution.
+See [the detailed scope and evidence](gpu-energy-validation.md). It does not
+certify GPU forces or GPU saved-model reconstruction/prediction.
 
 ## CPU provider runtime compatibility
 

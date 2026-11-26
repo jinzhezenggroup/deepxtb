@@ -1,6 +1,7 @@
 {
   "format": "deepxtb.scc_training",
   "version": 1,
+  "execution": {"nn_device": "cpu", "scc_backend": "cpu"},
   "manifest": "../outputs/spice-force-v1/manifest.json",
   "splits": "manifest",
   "inference": {

@@ -23,7 +23,8 @@ Native tests are marked by capability:
 - `native_cuda` requires the explicitly selected CUDA xTBloom research library
   and a CUDA-capable PyTorch runtime;
 - `native_cpu_cuda` requires the CPU xTBloom library and a CUDA-capable PyTorch
-  runtime for the host-staged CUDA-model test.
+  runtime for CUDA NN / CPU SCC tests. GPU-only descriptor identity tests use
+  the same runtime fixture without loading a native library.
 
 The canonical ENV01 settings are:
 
@@ -72,3 +73,9 @@ processes and preserves signals, timeouts and logs. See
 [the runtime diagnostic guide](../docs/native-runtime-diagnostics.md). The native
 environment-growth regression also checks that the process exits normally,
 including teardown; a finite SCC scalar alone does not pass that gate.
+
+Issue #116 energy gates are `test_smooth_gpu.py`, `test_mixed_ao_gpu.py` and
+`test_gpu_train_cli.py`. Run them in a GPU allocation with
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`, `--require-native` and the supported CPU
+library. Missing CUDA must fail the required invocation. Their numerical and
+training scope is recorded in [GPU energy validation](../docs/gpu-energy-validation.md).
