@@ -510,6 +510,6 @@ to independently fit geometry-only, frozen uncorrected-density and
 self-consistent comparators with three fixed seeds and training-only elemental
 calibration. Route-bound artifacts and saved predictions support separate-process
 reload and offline coverage-aware reports. The
-[recorded WIP smoke study](docs/feedback-study-20261126.md) found insufficient
+[recorded study and clean-commit reproduction](docs/feedback-study-20261126.md) found insufficient
 evidence for feedback benefit at its small fixed budget and numerical resolution;
-it is not a formal clean-commit research reproduction or a general accuracy claim.
+the result does not establish general accuracy or feedback equivalence.

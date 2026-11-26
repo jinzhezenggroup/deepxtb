@@ -10,8 +10,10 @@ improvement. There are only two held-out molecule groups and three seeds.
 
 This is explicitly a **dirty/non-reproducible WIP smoke study** under the local
 execution policy, rather than a formal clean-commit research reproduction.
-The source manifests and archived predictions identify its exact bytes. A
-formal clean-commit run is NOT RUN. No hyperparameter, tolerance, seed or split
+The source manifests and archived predictions identify its exact bytes. At
+that point a formal clean-commit run was NOT RUN; the later reproduction is
+recorded below and preserves the original WIP identities. No hyperparameter,
+tolerance, seed or split
 was changed after observing these results; the native experiment was not
 repeated to improve its errors.
 
@@ -109,3 +111,58 @@ Their integration checks are distinct from this immutable smoke record. The
 captured exit code was zero. Slurm accounting and optional pre-commit are
 UNAVAILABLE in the prepared environment. CUDA, DPA4, forces, finite-temperature
 and periodic systems were NOT RUN by this study.
+
+## Formal clean-commit reproduction
+
+After publication authorization, the same fixed scientific protocol was run
+from published commit `60354715587b0c51a25002c2f42d8300a444f1b2` in a dedicated
+detached Git worktree. Every model run recorded that exact commit with
+`dirty=false`. The original WIP records above remain unchanged. Review fixes
+reject modified dataset bytes, inconsistent failed-run status, unfitted or
+changed calibration, and invalid comparator heads; they do not change the
+scientific seeds, split, model budget or numerical settings.
+
+The dedicated non-editable environment was prepared in Slurm 2059 with:
+
+```bash
+uv sync --locked --extra dev --python 3.11 --no-editable --offline \
+  --reinstall-package deepxtb
+```
+
+No dependencies were installed in the subsequent test or experiment jobs.
+The canonical lock and pinned native-library hashes are the same as above.
+Execution used Linux host `node4`, two allocated CPUs, 4 GiB memory, five-minute
+Slurm limits, one native/PyTorch/OpenBLAS thread and no requested GPU.
+
+- **PASS**, Slurm 2061: `ruff check deepxtb tests`; 260 portable tests with
+  40 native deselected; 37 real native CPU tests with 263 other cases
+  deselected, using `pytest tests -m native_cpu --require-native` and the
+  explicitly selected pinned library. Captured exit 0.
+- **PASS**, Slurm 2062: all 11 frozen-input cases, including three actual
+  native CPU fixtures. Baseline, repeated-density and lifetime comparisons
+  use `rel=0` / `rtol=0` with their unchanged absolute thresholds. Multi-step
+  parameter differences retain errors approximately `1.93e-10`, `1.73e-11`,
+  `1.01e-12`. Captured exit 0.
+- **PASS**, Slurm 2063: three seeds, nine independently trained models and all
+  72 held-out predictions, with full coverage and no failures. Nine separate
+  reload processes reproduced all energies and statuses exactly, maximum
+  absolute energy difference zero. Separate-process offline evaluation
+  reproduced the complete new report JSON. Captured exit 0.
+
+The source identity is intentionally different from the WIP protocol hash.
+New immutable output identities:
+
+| Identity | Value |
+| --- | --- |
+| Published clean source | `60354715587b0c51a25002c2f42d8300a444f1b2` |
+| Formal resolved protocol hash | `73deed0738dfcf6534c26e0b8c969409166ec3158858dfa21d7718f92a04c6af` |
+| Formal report SHA-256 | `b3b322a796ddff5eb1354f98b14e91294ac66e4599985a8dc662194ff0924a64` |
+| Verification summary SHA-256 | `8961547dfe8abf5a6e62449ea4bdda72378d6c7e6efe4ac065e898473a8e97eb` |
+
+All per-seed errors, baseline values, the paired group contrast and the
+insufficient-evidence conclusion above were reproduced. The new report
+explicitly includes failed-run status and independent-baseline costs; those
+additive report fields do not alter the original WIP artifact. The clean
+reproduction is a reproducibility gate with a fixed budget, not a new tuning
+trial or evidence of general feedback effectiveness. The original study's
+small-sample and numerical-resolution limitations still apply.
