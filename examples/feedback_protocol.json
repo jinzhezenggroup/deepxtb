@@ -1,0 +1,45 @@
+{
+  "format": "deepxtb.feedback_protocol",
+  "version": 1,
+  "question": "Does learned potential feedback add detectable held-out energy value beyond an independently trained frozen uncorrected-density comparator?",
+  "reference_subset": "spice_des_monomers_v1",
+  "training_config": "spice_energy_cpu.json",
+  "source_selection": "All 32 frozen records and whole-molecule train/validation/test groups are retained unchanged.",
+  "seeds": [20261126, 20261127, 20261128],
+  "routes": ["raw", "calibrated", "geometry_only", "frozen_baseline", "self_consistent"],
+  "training": {
+    "epochs": 2,
+    "batch_size": 4,
+    "learning_rate": 0.0001,
+    "shuffle": true,
+    "objective": "mean_squared_total_energy_per_frame",
+    "selection": "minimum_validation_total_energy_RMSE",
+    "tuning_trials_per_route": 0,
+    "independent_optimizers": true,
+    "same_initial_seed_and_shuffle_order_per_route": true,
+    "initial_element_offsets": "fit_on_all_frozen_training_frames_only_then_freeze_and_apply_exactly_once",
+    "trainable_element_constants": false,
+    "geometry_route": "electronic_encoder_parameters_zero_and_frozen; other_head_dimensions_unchanged; disclose_fewer_trainable_parameters",
+    "frozen_route": "train_independently_on_owned_converged_uncorrected_native_density_and_matching_projection; no_learned_energy_or_potential_in_baseline_SCC",
+    "self_consistent_route": "train_independently_with_learned_energy_and_density_potential_in_native_SCC"
+  },
+  "reporting": {
+    "units": {"energy": "hartree", "positions": "bohr"},
+    "total_and_per_atom_errors": ["MAE", "RMSE"],
+    "relative_energy": "subtract_the_lowest_reference_energy_conformer_of_each_test_molecule_from_both_prediction_and_reference; retain_all_conformers",
+    "replicates": "initialization_seeds_and_whole_molecule_groups; never_treat_correlated_conformers_as_independent_replicates",
+    "uncertainty": "report_seed_level_results_and_group_aware_paired_uncertainty; disclose_two_test_groups_and_three_seeds_as_low_resolution",
+    "coverage": "preserve_every_expected_frame_and_seed; report_route_success_counts_and_common_success_comparisons",
+    "cost": "native_solve_counts_SCC_iterations_and_wall_time_with_machine_identity; not_a_general_performance_benchmark",
+    "failure_policy": "preserve_failed_routes_seeds_and_requested_IDs; no_error_based_filtering_or_retry_tuning",
+    "offline": "recompute_tables_from_hashed_saved_predictions_without_native_SCC"
+  },
+  "interpretation": {
+    "primary_contrast": "independently_trained_self_consistent_minus_frozen_baseline",
+    "secondary_diagnostic": "same_checkpoint_feedback_on_off_is_not_the_primary_comparison",
+    "allowed_conclusions": ["benefit_in_studied_domain", "no_detected_benefit", "worse_in_studied_domain", "insufficient_evidence"],
+    "default_limit": "The tiny pipeline dataset and short fixed budget do not establish chemical universality, broad accuracy, novelty, or equivalence."
+  },
+  "prior_information": "The earlier #73/#75 one-seed pipeline smoke showed raw, calibrated, and learned-SCC total MAEs near 133.95, 0.00737, and 0.01523 Hartree. Those outcomes were already visible before this protocol; no comparator seed, budget, split, or objective is tuned using them. This is not a claim of a previously unseen test set.",
+  "not_validated": ["forces", "CUDA", "DPA4", "finite_temperature", "periodic_systems", "scalable_analytic_response", "general_accuracy"]
+}
