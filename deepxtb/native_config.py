@@ -24,6 +24,19 @@ _ENVIRONMENT_NAMES: dict[NativeLibraryKind, str] = {
 }
 _LEGACY_CPU_ENVIRONMENT = "XTBLOOM_LIBRARY"
 
+# Reject only builds with retained, reproducible process-crash evidence. This
+# identifies one binary, not every MKL provider or every build of its source.
+# An unknown hash still requires independent native runtime acceptance.
+_KNOWN_UNSAFE_BUILDS: dict[str, str] = {
+    "9628d0bd097f62e9696f51f5a549ec7f33ae9191a59dd390aa0116363bb1b2cf": (
+        "CPU/MKL isolated-runtime SIGSEGV reproduced after process environment "
+        "growth; see #114 "
+        "(https://github.com/jinzhezenggroup/deepxtb/issues/114). "
+        "Use the supported OpenBLAS CPU reference described in "
+        "docs/native-cpu-reference.md."
+    ),
+}
+
 # These are the symbols configured by the CPU callback bridge. The CUDA device
 # symbols are intentionally separate: a CPU build must not be rejected merely
 # because it does not export unrelated CUDA upload/gradient entry points.
@@ -126,6 +139,7 @@ class NativeLibraryReport:
     abi_checks: tuple["NativeABICheck", ...] = ()
     abi_mismatches: tuple[str, ...] = ()
     load_error: str | None = None
+    compatibility_error: str | None = None
 
     @property
     def usable(self) -> bool:
@@ -133,6 +147,7 @@ class NativeLibraryReport:
 
         return (
             self.load_error is None
+            and self.compatibility_error is None
             and not self.missing_symbols
             and not self.abi_mismatches
         )
@@ -144,6 +159,7 @@ class NativeLibraryReport:
             "abi_checks": [check.as_dict() for check in self.abi_checks],
             "abi_mismatches": list(self.abi_mismatches),
             "backend": self.kind,
+            "compatibility_error": self.compatibility_error,
             "header_path": None if self.header_path is None else str(self.header_path),
             "header_sha256": self.header_sha256,
             "library_path": None if self.path is None else str(self.path),
@@ -162,6 +178,8 @@ class NativeLibraryReport:
         if self.usable:
             return ""
         details: list[str] = []
+        if self.compatibility_error:
+            details.append(self.compatibility_error)
         if self.load_error:
             details.append(self.load_error)
         if self.missing_symbols:
@@ -310,10 +328,12 @@ def inspect_native_library(
     """Load a library and report the symbols required by the requested mode.
 
     The preflight does not create an xTBloom context or run a calculation. It
-    loads the shared object, checks exported symbol names, invokes only the
-    CPU struct initializers to verify struct_size/api_version, and records
-    hashes for reproducibility. CUDA device symbols are optional unless the
-    caller explicitly requests the device evaluator.
+    rejects exact known-unsafe build hashes before loading the shared object.
+    Otherwise it checks exported symbol names, invokes only the CPU struct
+    initializers to verify struct_size/api_version, and records hashes for
+    reproducibility. CUDA device symbols are optional unless the caller
+    explicitly requests the device evaluator. Passing these checks does not
+    establish native runtime safety.
     """
 
     required = CORE_NATIVE_SYMBOLS + (
@@ -349,6 +369,27 @@ def inspect_native_library(
         else:
             header_hash = _sha256(resolved_header)
 
+    library_hash = _sha256(selection.path)
+    incompatibility = _KNOWN_UNSAFE_BUILDS.get(library_hash)
+    if incompatibility is not None:
+        return NativeLibraryReport(
+            path=selection.path,
+            kind=kind,
+            header_path=resolved_header,
+            library_sha256=library_hash,
+            header_sha256=header_hash,
+            required_symbols=required,
+            missing_symbols=(),
+            optional_cuda_symbols=optional,
+            missing_optional_cuda_symbols=(),
+            load_error=header_error,
+            compatibility_error=(
+                f"known unsafe xTBloom build SHA-256 {library_hash}: "
+                f"{incompatibility} Library not loaded; symbol and ABI probes "
+                "NOT RUN."
+            ),
+        )
+
     try:
         library = ctypes.CDLL(str(selection.path))
     except OSError as exc:
@@ -356,7 +397,7 @@ def inspect_native_library(
             path=selection.path,
             kind=kind,
             header_path=resolved_header,
-            library_sha256=_sha256(selection.path),
+            library_sha256=library_hash,
             header_sha256=header_hash,
             required_symbols=required,
             missing_symbols=required,
@@ -376,7 +417,7 @@ def inspect_native_library(
         path=selection.path,
         kind=kind,
         header_path=resolved_header,
-        library_sha256=_sha256(selection.path),
+        library_sha256=library_hash,
         header_sha256=header_hash,
         required_symbols=required,
         missing_symbols=missing,

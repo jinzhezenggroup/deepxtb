@@ -108,3 +108,11 @@ GFN2/SCC settings as the bridge. It raises on invalid or unconverged SCC.
 This entry point requires zero electronic temperature and returns energy
 only. Native CUDA, force or parameter derivatives, and chemical accuracy
 are outside this reference check.
+
+## Runtime compatibility
+
+The ABI doctor does not certify provider/runtime safety. DeepXTB rejects one
+exact CPU/MKL build with reproduced process crashes before loading it; see
+[native runtime diagnostics](native-runtime-diagnostics.md). Use the pinned
+OpenBLAS reference above for the supported CPU path. A different library hash
+still requires real native acceptance.

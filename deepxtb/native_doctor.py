@@ -67,6 +67,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "required_symbols",
             "abi_checks",
             "abi_mismatches",
+            "compatibility_error",
             "load_error",
             "missing_symbols",
             "optional_cuda_symbols",
