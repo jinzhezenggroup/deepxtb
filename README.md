@@ -496,3 +496,55 @@ The version 2 safe radial inference bundle preserves this smooth configuration
 and rejects mismatched projection identities, scales or power orders even when
 feature widths agree. External geometry callables, CUDA deployment and force
 training are outside its supported reconstruction contract.
+
+## Configuration-driven CPU energy training
+
+The experimental radial/smooth reference has an energy-only training command.
+It consumes DATA01 total labels in Hartree and structures in bohr, restricted to
+zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB. The declared element
+and charge/multiplicity domain is checked before a solve. The existing DeepMD
+training tool remains a plumbing smoke tool.
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+uv run --locked python -m deepxtb.train_cli --help
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
+  --library /path/to/cpu/libxtbloom.so --output outputs/energy-run
+```
+
+Run these commands in the applicable compute allocation. Paths inside the JSON
+resolve relative to that JSON file. The example freezes all 32 reference frames
+and their molecule-grouped train/validation/test partition before native SCC is
+run; it uses two epochs, a seeded hidden width of eight, and four structures per
+serial-ragged batch. The objective averages squared total-energy errors over
+frames, so atom padding does not change normalization. Test labels are never
+used for calibration, updates or model selection.
+
+`calibration.enabled` fits elemental offsets from training labels and same-build
+uncorrected training baselines only. `rank_deficient_policy` must explicitly be
+`error` or `minimum_norm`; the latter records nonidentifiability rather than
+claiming unique element energies. Calibration requires an enabled elemental
+constant table. Its initial values and fit records are saved separately in
+`initial_calibration.json`, since the model's elemental constants may change
+later. With calibration disabled the file records an explicit empty table.
+
+A new run directory contains resolved configuration, dataset/split/config and
+library identities, fixed `splits.json`, per-epoch training and validation
+metrics, frame coverage and SCC iterations, wall times, and the initial
+calibration. `best` selects validation energy RMSE and `last` preserves the final
+model; both are safe radial inference bundles. Model parameter changes are
+reported separately for the electronic, geometry and fitting branches. The
+current differentiable CPU API performs two native solves per evaluated
+structure (corrected and callback-disabled baseline); calibration adds one
+baseline solve per training frame. The example plans 112 native solves, with
+no force stencils. Metrics distinguish these counts from frame evaluations and
+report a measured epoch-cost estimate.
+
+A failed SCC, invalid energy/temperature, or checked update stops the command,
+records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
+only after all epochs complete, so a later failed epoch cannot leave a previous
+checkpoint looking like a successful run. Validation retains the local
+autograd needed to construct the NN potential and performs no optimizer step.
+This command does not provide force supervision, CUDA/DPA4 training, exact
+optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
+its declared tiny domain.
