@@ -26,6 +26,11 @@ if os.name == "posix":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 library = Path(sys.argv[1]).resolve()
+# Ensure setenv owns a heap vector before the provider borrows environ. An
+# untouched exec-time stack vector could remain readable after its first copy.
+prefix = f"DEEPXTB_ISSUE114_{os.getpid()}_"
+os.environ[f"{prefix}bootstrap"] = "before-native-provider-load"
+host_environ = ctypes.c_void_p.in_dll(ctypes.CDLL(None), "environ")
 structure = StructureInput(
     np.array([1, 1]),
     np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
@@ -59,11 +64,13 @@ try:
     # setenv may relocate its pointer array. A native runtime must not retain
     # borrowed pointers into that old storage across ordinary environment edits.
     initial_environment_count = len(os.environ)
-    prefix = f"DEEPXTB_ISSUE114_{os.getpid()}_"
+    before_environment = host_environ.value
     for index in range(512):
         key = f"{prefix}{index}"
         assert key not in os.environ
         os.environ[key] = f"task-owned-environment-value-{index}"
+    after_environment = host_environ.value
+    assert after_environment != before_environment, "environment did not relocate"
     # Own every buffer; exercise allocator reuse without touching native data.
     # Keep them alive through the subsequent solves and context destruction.
     pointer_size = ctypes.sizeof(ctypes.c_void_p)
@@ -75,6 +82,7 @@ try:
     ]
     print(json.dumps({
         "phase": "environment-relocated", "variables_added": 512,
+        "before_environ": before_environment, "after_environ": after_environment,
         "heap_buffers": len(heap_buffers),
         "heap_bytes": sum(ctypes.sizeof(value) for value in heap_buffers),
     }), flush=True)

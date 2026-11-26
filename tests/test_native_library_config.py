@@ -284,4 +284,7 @@ def test_known_unsafe_build_is_rejected_before_any_native_load(
     assert payload["library_sha256"] == unsafe_hash
     assert payload["compatibility_error"] == report.compatibility_error
     assert payload["abi_checks"] == []
+    arguments.remove("--json")
+    assert native_doctor_main(arguments) == 1
+    assert "compatibility_error: known unsafe" in capsys.readouterr().out
     assert load_calls == []
