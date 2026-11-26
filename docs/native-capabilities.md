@@ -16,7 +16,7 @@ extension exports. The upstream install excludes the extension header.
 | --- | --- | --- | --- |
 | `cpu`, CPU model | CPU SCC and PyTorch callback. The verified force reference uses built-in radial geometry and `pdm-smooth-trace-v2` with `native-shell-active-ao-v2`. CPU tests also cover the native-shell spectrum. | `native` uses the stationary native force plus the callback's geometry and projection derivatives. `finite_difference` differences full corrected SCC energies. | **Validated in the CPU reference domain.** The first energy parameter derivative uses the stationary converged-state surrogate. Force-loss backpropagation in both forward modes uses the complete-SCC difference graph, with six displaced corrected solves per atom. |
 | `cpu`, CUDA model | CPU SCC and a CUDA PyTorch callback. AO inputs move to the model device, and the potentials return to the host. | Same callback algorithms. The hybrid fixture requests a native forward force. | **Experimental.** The fixture checks CUDA tensors and backward connectivity through a joint loss. Numerical force and parameter derivatives for this hybrid configuration are unvalidated. |
-| `cuda-host-staged` | A CUDA context routes synchronous corrected SCC through its CPU cache when a host callback is installed. PyTorch can run on CPU or CUDA. Clearing the callback for an uncorrected solve routes it back to CUDA. Asynchronous callback enqueue is unsupported. | Same callback algorithms. | **Experimental.** The fixture exercises the energy graph. Force derivatives are unvalidated. The reported correction energy subtracts a CUDA baseline from a CPU corrected energy. |
+| `cuda-host-staged` | A CUDA context routes synchronous corrected SCC through its CPU cache when a host callback is installed. Its uncorrected baseline uses a separate CPU context from the same loaded library, with the same GFN2, FP64 and SCC settings. PyTorch can run on CPU or CUDA. Asynchronous callback enqueue is unsupported. | Same callback algorithms. | **Experimental.** The fixture exercises the energy graph. Force derivatives are unvalidated. A missing CPU reference context or failed baseline rejects the pair. |
 | `cuda-device` | Native CUDA SCC and device evaluator, with built-in radial geometry and diagonal native-shell projection. No Python callback in the SCC loop. | In `self_consistent`, `native` requests the device stationary force and `finite_difference` differences corrected CUDA SCC energies. The pinned native force code propagates overlap seeds through the integral reverse and adds explicit radial geometry derivatives. | **Experimental.** `device_training=True` enables native parameter-gradient download. The current force-training entry uses native analytic forward forces and a backward-only complete-SCC difference graph. It selects that forward path even when the bridge was constructed with `force_mode="finite_difference"`. There is no analytic mixed parameter-force derivative or current numerical certification for either CUDA force path. |
 
 The CPU callback accepts the legacy native-shell eigenspectrum, the fixed
@@ -34,7 +34,23 @@ checkpoints and the fixtures below use
 [Pinned device descriptor](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/src/backends/cuda/external_energy_device_evaluator.cu#L251-L325) ·
 [Pinned device force assembly](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/src/backends/cuda/gfn2_energy_force_execution.cu#L1424-L1505) ·
 [Pinned context dispatch](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/src/api.cpp#L842-L872) ·
-[Host-staged baseline follow-up](https://github.com/jinzhezenggroup/deepxtb/issues/107)
+[Host-staged baseline regression](../tests/test_host_staged_baseline.py)
+
+For host staging, `scc_backend="cpu-host-staged"` identifies the corrected
+solve; `baseline_scc_backend="cpu"` identifies the callback-free reference.
+`context_backend` and `baseline_context_backend` distinguish the CUDA and CPU
+contexts. Paired results also retain baseline SCC convergence, status and
+iteration counts. A callback-free diagnostic solve on this bridge uses the
+same CPU reference context. CUDA device mode retains a CUDA baseline, reported
+as `baseline_scc_backend="cuda"`.
+
+Host staging requires `XTBLOOM_CPU_ISA=baseline` before bridge construction.
+The pinned dependency's CUDA-context CPU cache uses baseline ISA, whereas an
+explicit CPU context resolves its ISA from that environment variable (unset
+means `auto`, which can select AVX2). The bridge rejects unset or other values
+before loading a library; it does not change the process environment.
+[Context ISA selection](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/src/runtime/backend.cpp#L80-L106) ·
+[CPU ISA resolution](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/src/cpu_dispatch/features.cpp#L84-L92)
 
 Strict parameter training requires zero electronic temperature for every
 backend. A nonzero-temperature native energy is a Helmholtz free energy.
@@ -88,7 +104,7 @@ forces as well and checks CUDA placement and a finite, nonzero gradient.
 
 ```bash
 uv run --locked --no-sync python -m deepxtb.native_doctor --kind cuda --require-device-symbols --json
-uv run --locked --no-sync pytest tests/test_backend.py -m native_cuda \
+XTBLOOM_CPU_ISA=baseline uv run --locked --no-sync pytest tests/test_backend.py tests/test_host_staged_baseline.py -m native_cuda \
   --require-native --native-cuda-library "$DEEPXTB_XTBLOOM_CUDA_LIBRARY" -q -rs
 uv run --locked --no-sync pytest tests/test_backend.py -m native_cpu_cuda \
   --require-native --native-library "$DEEPXTB_XTBLOOM_LIBRARY" -q -rs
