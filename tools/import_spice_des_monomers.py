@@ -158,11 +158,37 @@ def main() -> int:
     parser.add_argument(
         "--raw-responses", type=Path, help="also check stored archive HTTP responses"
     )
+    parser.add_argument(
+        "--first-per-group", action="store_true",
+        help="materialize only the first frozen frame of every molecule group",
+    )
     args = parser.parse_args()
     try:
         frames, source = read_subset()
         if args.raw_responses is not None:
             _verify_raw_responses(args.raw_responses, source["raw_response_sha256"])
+        if args.first_per_group:
+            # Fixed source order, before any native/model result; keep all groups
+            # in their original partitions and never select on reference errors.
+            seen = set()
+            selected = []
+            for frame in frames:
+                if frame.group_id not in seen:
+                    selected.append(frame)
+                    seen.add(frame.group_id)
+            frames = selected
+            ids = {frame.frame_id for frame in frames}
+            source = {
+                **source,
+                "selection": (
+                    "first frozen frame per molecule group; no label filtering"
+                ),
+                "splits": {
+                    name: [frame_id for frame_id in values if frame_id in ids]
+                    for name, values in source["splits"].items()
+                },
+            }
+            _validate_splits(frames, source["splits"])
         if args.output is not None:
             print(save_reference_dataset(frames, args.output, metadata=source))
     except (KeyError, OSError, TypeError, ValueError) as exc:
