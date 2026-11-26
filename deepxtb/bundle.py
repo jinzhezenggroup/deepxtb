@@ -519,10 +519,13 @@ class RadialInferenceBundle:
             raise ValueError("this inference bundle currently supports energy-only SCC")
         bridge = self.make_bridge(library_path=library_path)
         try:
-            return bridge.self_consistent_torch(
-                structure, correction_model=self.model,
-                backend=XTBloomBackend(sc_bridge=bridge), request_forces=False,
-            )
+            # Inference still differentiates E_NN with respect to density to
+            # construct the SCC potential, even without optimizer updates.
+            with torch.enable_grad():
+                return bridge.self_consistent_torch(
+                    structure, correction_model=self.model,
+                    backend=XTBloomBackend(sc_bridge=bridge), request_forces=False,
+                )
         finally:
             bridge.close()
 
