@@ -43,6 +43,7 @@ from .native_abi import (
     _DeviceModel,
 )
 from .native_config import load_native_library
+from .scc_settings import SCCSettings, temperature_in_hartree
 from .state import ChargeSpinCondition
 
 _STATUS_SUCCESS = 0
@@ -84,6 +85,7 @@ class DifferentiableSCCResult:
     # Native-backed storage is copied before this state or its energy graph is
     # retained, so it remains valid across later solves and context teardown.
     state: torch.Tensor | None = None
+    energy_derivative_mode: str = "parameter_gradient_surrogate"
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class DifferentiableSCCBatchResult:
     # function. They remain ragged rather than being padded into native AO
     # storage, matching the force-mask contract.
     states: tuple[torch.Tensor, ...] | None = None
+    energy_derivative_mode: str = "parameter_gradient_surrogate"
 
 
 _DEVICE_PARAMETER_NAMES = (
@@ -297,6 +300,8 @@ class NativeSCCBridge(SCCBridge):
         charge_tolerance: float = 1.0e-6,
         energy_tolerance: float = 1.0e-8,
         electronic_temperature: float = 0.0,
+        electronic_temperature_unit: str = "hartree",
+        energy_kind: str | None = None,
         n_radial: int = 16,
         projection_width: int | None = None,
         projection_mode: str = "auto",
@@ -374,11 +379,19 @@ class NativeSCCBridge(SCCBridge):
         if finite_difference_step <= 0.0 or not np.isfinite(finite_difference_step):
             raise ValueError("finite_difference_step must be finite and positive")
         self.model = model
-        self.cpu_threads = int(cpu_threads)
-        self.max_scc_iterations = int(max_scc_iterations)
+        self.cpu_threads = cpu_threads
+        self.max_scc_iterations = max_scc_iterations
         self.charge_tolerance = float(charge_tolerance)
         self.energy_tolerance = float(energy_tolerance)
-        self.electronic_temperature = float(electronic_temperature)
+        self.electronic_temperature = temperature_in_hartree(
+            electronic_temperature, electronic_temperature_unit,
+        )
+        settings = self.calculation_settings
+        if energy_kind is not None and energy_kind != settings.energy_kind:
+            raise ValueError(
+                f"native energy_kind is {settings.energy_kind!r} at the "
+                "requested temperature"
+            )
         self.n_radial = int(n_radial)
         self.projection_width = (
             None if projection_width is None else int(projection_width)
@@ -420,6 +433,40 @@ class NativeSCCBridge(SCCBridge):
                 self._context, self._callback, None
             )
             self._check_status(status, "installing DeepXTB callback")
+
+    @property
+    def calculation_settings(self) -> SCCSettings:
+        """Validate the settings used to populate each native compute call."""
+        return SCCSettings(
+            cpu_threads=self.cpu_threads,
+            max_scc_iterations=self.max_scc_iterations,
+            charge_tolerance=self.charge_tolerance,
+            energy_tolerance=self.energy_tolerance,
+            electronic_temperature=self.electronic_temperature,
+        )
+
+    def _check_backend(self, backend: XTBloomBackend, *, training=False) -> None:
+        if not isinstance(backend, XTBloomBackend):
+            raise TypeError("backend must be an XTBloomBackend instance")
+        settings = self.calculation_settings
+        for name in (
+            "method", "cpu_threads", "max_scc_iterations", "charge_tolerance",
+            "energy_tolerance", "electronic_temperature", "energy_kind",
+        ):
+            if getattr(backend, name) != getattr(settings, name):
+                raise ValueError(f"conflicting facade/bridge setting: {name}")
+        expected_backend = "cpu" if self.native_backend == "cpu" else "cuda"
+        if backend.backend not in {"auto", expected_backend}:
+            raise ValueError("conflicting facade/bridge setting: backend")
+        if backend.warm_start:
+            raise ValueError("native SCC bridge does not support warm_start")
+        if backend.sc_bridge is not self:
+            raise ValueError("facade must reference this native SCC bridge")
+        if training and settings.electronic_temperature != 0:
+            raise ValueError(
+                "stationary parameter-gradient training requires zero electronic "
+                "temperature; finite-temperature training is not validated"
+            )
 
     @staticmethod
     def _load_library(
@@ -1216,6 +1263,7 @@ class NativeSCCBridge(SCCBridge):
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
 
+        settings = self.calculation_settings
         numbers = np.ascontiguousarray(structure.atomic_numbers, dtype=np.int32)
         positions = np.ascontiguousarray(structure.positions, dtype=np.float64)
         atom_offsets = np.asarray([0, numbers.size], dtype=np.int64)
@@ -1254,10 +1302,10 @@ class NativeSCCBridge(SCCBridge):
         options.flags = _COMPUTE_ENERGY | _COMPUTE_ATOMIC_CHARGES
         if request_forces:
             options.flags |= _COMPUTE_FORCES
-        options.max_scc_iterations = self.max_scc_iterations
-        options.charge_tolerance = self.charge_tolerance
-        options.energy_tolerance = self.energy_tolerance
-        options.electronic_temperature = self.electronic_temperature
+        options.max_scc_iterations = settings.max_scc_iterations
+        options.charge_tolerance = settings.charge_tolerance
+        options.energy_tolerance = settings.energy_tolerance
+        options.electronic_temperature = settings.electronic_temperature
 
         result = _BatchResult()
         self._check_status(
@@ -1352,6 +1400,10 @@ class NativeSCCBridge(SCCBridge):
             density_spin=self._last_density_spin if callback_enabled else None,
             metadata={
                 "method": "GFN2-xTB",
+                **settings.as_dict(),
+                "model_dtype": str(next(self.model.parameters()).dtype),
+                "representation": self.model.descriptor_config.to_dict(),
+                "projection_mode": self.projection_mode,
                 "backend": self.native_backend,
                 "scc_backend": (
                     "cpu"
@@ -1479,6 +1531,7 @@ class NativeSCCBridge(SCCBridge):
             raise ValueError(
                 "NativeSCCBridge was initialized with a different correction model"
             )
+        self._check_backend(backend)
         with self._lock:
             corrected = self._compute_native_checked(
                 "corrected SCC solve",
@@ -1621,6 +1674,9 @@ class NativeSCCBridge(SCCBridge):
                     "end_to_end_scc": True,
                     "device_parameter_gradients": True,
                     "gradient_splice": "native_value_plus_device_parameter_vjp",
+                    "energy_derivative_mode": "parameter_gradient_surrogate",
+                    "state_derivatives_supported": False,
+                    "higher_derivatives_supported": False,
                     "bridge": "native-ctypes-research",
                 }
             )
@@ -1784,6 +1840,7 @@ class NativeSCCBridge(SCCBridge):
             raise ValueError(
                 "NativeSCCBridge was initialized with a different correction model"
             )
+        self._check_backend(backend, training=True)
         if self.native_backend == "cuda-device":
             if self.device_training:
                 if request_forces:
@@ -1805,12 +1862,6 @@ class NativeSCCBridge(SCCBridge):
             )
         if not isinstance(structure, StructureInput):
             raise TypeError("structure must be a StructureInput")
-        # ``backend`` is part of the SCCBridge contract and is kept in the
-        # signature for callers that configure xTBloom options there.  The
-        # native bridge itself owns the private shared-library context.
-        if backend is None:
-            raise TypeError("backend must be an XTBloomBackend instance")
-
         use_analytic_forces = request_forces and self.force_mode == "native"
 
         def corrected_energy(
@@ -1939,6 +1990,9 @@ class NativeSCCBridge(SCCBridge):
                         "strict_nn_forces": bool(request_forces),
                         "end_to_end_scc": True,
                         "gradient_splice": "native_value_plus_final_nn_graph",
+                        "energy_derivative_mode": "parameter_gradient_surrogate",
+                        "state_derivatives_supported": False,
+                        "higher_derivatives_supported": False,
                         "bridge": "native-ctypes-research",
                     }
                 )

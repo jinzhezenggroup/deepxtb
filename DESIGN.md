@@ -179,11 +179,13 @@ graph 保留期间会先复制 native callback 的密度缓冲区；ragged batch
 额外 `6 * natom` 次 native SCC），再把这些位移计算的 NN 图组合成可反传的力。
 因此力损失也会更新 NN 参数，并包含 SCC 密度响应；代价是计算昂贵。后续生产版
 已实现通用 `implicit_adjoint_gradients` 以及训练层的
-`scc_train_step_implicit`：给定收敛态和 SCC residual，可用
+`scc_train_step_implicit`：给定收敛态、SCC residual 和显式的真正完整状态目标
+`state_objective_fn`，可用
 \((\partial R/\partial D)^T\lambda=\partial E/\partial D\) 做 CP-SCF
 伴随求解，避免把全部 SCC 迭代展开进 autograd。当前 native CUDA loop 尚未
 暴露 residual/Jacobian matvec，因此该接口要求后端显式提供 residual，缺失时
-会报错而不会退化成冻结密度近似。
+会报错而不会退化成冻结密度近似。驻定参数梯度 surrogate 不具有完整状态导数，
+不能直接作为该伴随目标；当前严格参数梯度契约限定于零电子温度。
 
 如果 bridge 使用 `force_mode="native"`，`self_consistent_torch` 会直接保留
 callback force phase 的 geometry/projection 导数图，并以

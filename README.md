@@ -158,6 +158,20 @@ metrics = scc_train_step(
 
 `self_consistent_torch` 返回的能量数值与 xTBloom native corrected SCC 结果相同，
 但梯度来自最终收敛密度上的 `E_NN` 图，因此 `loss.backward()` 会更新 NN 参数。
+该对象明确标记为 `parameter_gradient_surrogate`：只约定驻定态的一阶参数导数，
+不提供完整的密度、坐标或高阶导数。严格参数训练要求电子温度为零；有限温度训练
+尚未验证，会明确报错。`scc_train_step_implicit` 必须显式提供真正的
+`state_objective_fn(state)`，不能直接对该 surrogate 再做一次状态响应修正。
+
+`XTBloomBackend(sc_bridge=bridge)` 默认继承 bridge 的 SCC 设置；显式冲突的
+方法、后端、温度、线程数、收敛设置和不支持的 warm start 会在计算前报错。
+温度参数默认保持底层 ABI 的 `kBT/Hartree` 单位；从参考数据的 Kelvin 输入时，
+必须显式设置 `electronic_temperature_unit="kelvin"`。换算采用公开 pinned native
+header 的常数。返回 metadata 同时记录 Kelvin 温度和实际传入的 `kBT/Hartree`。
+native 非零温度能量为 Helmholtz 自由能，零温时等于内能；`energy_kind` 请求
+必须与此一致。CPU FP64、非周期 GFN2、radial/smooth native-shell 的 CO 数值
+验收见 `tests/test_stationary_contract.py`，不代表更广化学域或 CUDA 梯度认证。
+
 默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
 `6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
 `force_mode="native"` 后可使用下一段的解析 callback 导数。

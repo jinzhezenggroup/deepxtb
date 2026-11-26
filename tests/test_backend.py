@@ -1060,7 +1060,7 @@ def _validation_test_structure() -> StructureInput:
 
 def _fake_native_bridge(library: _FakeNativeLibrary) -> NativeSCCBridge:
     bridge = NativeSCCBridge.__new__(NativeSCCBridge)
-    bridge.model = object()
+    bridge.model = DeepXTBDPA4Model(19, 2, hidden_dim=4).double()
     bridge.cpu_threads = 1
     bridge.max_scc_iterations = 12
     bridge.charge_tolerance = 2.0e-6
@@ -1069,6 +1069,7 @@ def _fake_native_bridge(library: _FakeNativeLibrary) -> NativeSCCBridge:
     bridge.native_backend = "cpu"
     bridge.device_training = False
     bridge._library = library
+    bridge.projection_mode = "native-shell"
     bridge._context = ctypes.c_void_p(1)
     bridge._callback_error = None
     bridge._last_callback_metadata = {}
@@ -1209,6 +1210,7 @@ def test_failed_force_stencil_reports_atom_axis_and_sign() -> None:
     bridge.native_backend = "cpu"
     bridge.finite_difference_step = 1.0e-4
     bridge._lock = threading.RLock()
+    bridge._check_backend = lambda backend: None
 
     failed_positions = np.array(
         [
