@@ -906,6 +906,7 @@ def scc_train_step_implicit(
     damping: float = 0.0,
     energy_weight: float = 1.0,
     backend: "XTBloomBackend | None" = None,
+    state_objective_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> dict[str, float]:
     """Train one SCC frame with a checked CP-SCF/implicit-adjoint update.
 
@@ -923,6 +924,13 @@ def scc_train_step_implicit(
         raise TypeError("structure must be a StructureInput")
     if not callable(residual_fn):
         raise TypeError("residual_fn must be callable")
+    if state_objective_fn is None:
+        raise ValueError(
+            "implicit training cannot use a parameter-gradient surrogate as "
+            "a state objective; supply a genuine state_objective_fn"
+        )
+    if not callable(state_objective_fn):
+        raise TypeError("state_objective_fn must be callable")
     _clear_training_gradients(model, optimizer)
     energy_weight, force_weight = _validate_objective_weights(energy_weight, None)
     assert force_weight is None
@@ -946,7 +954,12 @@ def scc_train_step_implicit(
     target = torch.as_tensor(
         float(target_energy), device=result.energy.device, dtype=result.energy.dtype
     )
-    objective = energy_weight * (result.energy - target).square().mean()
+    state_energy = state_objective_fn(result.state)
+    if not isinstance(state_energy, torch.Tensor) or state_energy.numel() != 1:
+        raise ValueError("state_objective_fn must return a scalar torch.Tensor")
+    if state_energy is result.energy:
+        raise ValueError("state_objective_fn returned the parameter-gradient surrogate")
+    objective = energy_weight * (state_energy - target).square().mean()
     context = _scc_context(structure, prefix="implicit SCC training frame")
     _validate_training_loss(objective, context=context)
     parameters = tuple(model.parameters())
@@ -973,8 +986,8 @@ def scc_train_step_implicit(
         parameter_gradients=all_gradients,
     )
     return {
-        "energy_loss": float(((result.energy - target).square()).detach().cpu()),
+        "energy_loss": float(((state_energy - target).square()).detach().cpu()),
         "total_loss": float(objective.detach().cpu()),
-        "energy": float(result.energy.detach().cpu()),
+        "energy": float(state_energy.detach().cpu()),
         "residual_norm": float(adjoint_result.residual_norm.cpu()),
     }

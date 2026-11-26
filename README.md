@@ -158,6 +158,22 @@ metrics = scc_train_step(
 
 `self_consistent_torch` 返回的能量数值与 xTBloom native corrected SCC 结果相同，
 但梯度来自最终收敛密度上的 `E_NN` 图，因此 `loss.backward()` 会更新 NN 参数。
+该对象明确标记为 `parameter_gradient_surrogate`：只约定驻定态的一阶参数导数，
+不提供完整的密度、坐标或高阶导数。严格参数训练要求电子温度为零；有限温度训练
+尚未验证，会明确报错。`scc_train_step_implicit` 必须显式提供真正的
+`state_objective_fn(state)`，不能直接对该 surrogate 再做一次状态响应修正。
+
+`XTBloomBackend(sc_bridge=bridge)` 默认继承 bridge 的 SCC 设置；显式冲突的
+方法、后端、温度、线程数、收敛设置和不支持的 warm start 会在计算前报错。
+温度默认单位保持各入口的历史约定：`XTBloomBackend` 使用 Kelvin，
+`NativeSCCBridge` 使用底层 ABI 的 `kBT/Hartree`；可通过
+`electronic_temperature_unit` 显式指定。内部统一使用 `kBT/Hartree`，调用公开
+Python Calculator 时还原为 Kelvin。换算采用公开 pinned native
+header 的常数。返回 metadata 同时记录 Kelvin 温度和实际传入的 `kBT/Hartree`。
+native 非零温度能量为 Helmholtz 自由能，零温时等于内能；`energy_kind` 请求
+必须与此一致。CPU FP64、非周期 GFN2、radial/smooth native-shell 的 CO 数值
+验收见 `tests/test_stationary_contract.py`，不代表更广化学域或 CUDA 梯度认证。
+
 默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
 `6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
 `force_mode="native"` 后可使用下一段的解析 callback 导数。
@@ -216,7 +232,8 @@ native CUDA loop 尚未暴露 residual/Jacobian matvec，因此不会伪装成�
 CP-SCF，缺少该 seam 时会显式报错。
 
 `self_consistent_torch` 返回的 `state` 是最终 callback 密度的可微 leaf；后端若能
-提供同形状的 `residual_fn(state)`，可以直接写：
+提供同形状的 `residual_fn(state)` 和真正完整的状态能量
+`state_objective_fn(state)`，可以写：
 
 为保证这个 leaf 在下一次 native solve 或 `bridge.close()` 后仍可用，bridge 在保留
 energy graph 时会把 native density buffer 复制到自有存储；不保留图的短生命周期
@@ -228,11 +245,13 @@ from deepxtb import scc_train_step_implicit
 metrics = scc_train_step_implicit(
     model, bridge, structure, target_energy, optimizer,
     residual_fn=my_scc_residual,
+    state_objective_fn=my_full_state_energy,
 )
 ```
 
 当前 host-staged xTBloom 只导出 state，不导出 residual/Jacobian，因此这段接口
-用于接入后续 device CP-SCF 实现；没有 residual 时会明确抛出错误。
+用于接入独立可微参考或后续 device CP-SCF 实现；缺少 residual 或完整状态目标时
+会明确抛出错误，不能把返回的能量 surrogate 直接作为该目标。
 
 详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
 
