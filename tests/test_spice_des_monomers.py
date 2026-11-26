@@ -57,3 +57,21 @@ def test_snapshot_and_group_leakage_are_rejected(tmp_path: Path):
     (tmp_path / "source.json").write_text(json.dumps(source), encoding="utf-8")
     with pytest.raises(ValueError, match="molecule group crosses splits"):
         importer.read_subset(tmp_path)
+
+
+def test_first_per_group_keeps_frozen_partitions(tmp_path, monkeypatch):
+    out = tmp_path / "tiny-force"
+    monkeypatch.setattr("sys.argv", [
+        "import_spice_des_monomers", "--first-per-group", "--output", str(out),
+    ])
+    assert importer.main() == 0
+    dataset = load_reference_dataset(
+        out / "manifest.json", require_energy=True, require_forces=True
+    )
+    assert len(dataset) == len({frame.group_id for frame in dataset}) == 8
+    assert {name: len(ids) for name, ids in dataset.metadata["splits"].items()} == {
+        "train": 4, "validation": 2, "test": 2,
+    }
+    _, source = importer.read_subset()
+    for partition, ids in dataset.metadata["splits"].items():
+        assert set(ids) <= set(source["splits"][partition])

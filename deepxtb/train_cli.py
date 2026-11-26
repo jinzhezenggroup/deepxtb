@@ -1,8 +1,9 @@
-"""Configuration-driven, energy-only CPU SCC training.
+"""Configuration-driven CPU SCC energy and optional force training.
 
 Run ``python -m deepxtb.train_cli --help``. This bounded reference command
 uses the existing checked serial-ragged training step and safe radial bundle;
-it does not implement force training or optimizer resume.
+force supervision uses the complete-SCC numerical reference, not an analytic
+mixed-response approximation. Optimizer resume is unsupported.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import platform
 import random
 import subprocess
 import time
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -79,6 +81,32 @@ def _positive(value: object, name: str) -> float:
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a finite positive number")
     return float(value)
+
+
+def _objective(config: dict) -> dict:
+    if config["format"] == "deepxtb.energy_training":
+        return {
+            "energy_weight": 1.0, "force_weight": 0.0,
+            "force_mode": "finite_difference",
+            "force_parameter_gradient_mode": "finite_difference_total_scc",
+            "finite_difference_step": 1.0e-4,
+        }
+    value = _keys(config["objective"], {
+        "energy_weight", "force_weight", "force_mode",
+        "force_parameter_gradient_mode", "finite_difference_step",
+    }, "objective")
+    for key in ("energy_weight", "force_weight"):
+        weight = value[key]
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"{key} must be finite and nonnegative")
+    if value["energy_weight"] == value["force_weight"] == 0:
+        raise ValueError("at least one objective weight must be positive")
+    if value["force_mode"] not in {"finite_difference", "native"}:
+        raise ValueError("force_mode must be finite_difference or native")
+    if value["force_parameter_gradient_mode"] != "finite_difference_total_scc":
+        raise ValueError("force gradients require finite_difference_total_scc")
+    _positive(value["finite_difference_step"], "finite_difference_step")
+    return dict(value)
 
 
 def _path(value: object, parent: Path, name: str) -> Path:
@@ -184,11 +212,44 @@ def _check_result(metadata: dict, frame: ReferenceFrame) -> None:
     _integer(metadata.get("scc_iterations"), "scc_iterations")
 
 
+def _solve_record(metadata: dict, frame: ReferenceFrame, objective: dict) -> dict:
+    force_active = objective["force_weight"] > 0
+    displaced = 6 * len(frame.atomic_numbers) if force_active else 0
+    expected = {
+        "corrected_scc_solves": 1 + displaced, "baseline_scc_solves": 1,
+        "force_displaced_scc_solves": displaced, "total_scc_solves": 2 + displaced,
+    }
+    if force_active:
+        if (
+            metadata.get("force_forward_mode") != objective["force_mode"]
+            or metadata.get("force_parameter_gradient_mode")
+            != objective["force_parameter_gradient_mode"]
+            or metadata.get("force_finite_difference_step")
+            != objective["finite_difference_step"]
+            or metadata.get("strict_nn_forces") is not True
+        ):
+            raise ValueError(
+                f"{frame.frame_id}: incompatible force derivative metadata"
+            )
+        for key, value in expected.items():
+            if type(metadata.get(key)) is not int or metadata[key] != value:
+                raise ValueError(f"{frame.frame_id}: invalid actual SCC count {key}")
+    return {
+        **{key: metadata.get(key, value) for key, value in expected.items()},
+        "force_forward_mode": metadata.get("force_forward_mode", "none"),
+        "force_parameter_gradient_mode": metadata.get(
+            "force_parameter_gradient_mode", "none"
+        ),
+        "force_finite_difference_step": metadata.get("force_finite_difference_step"),
+    }
+
+
 class _ObservedBatchBridge:
     """Record the existing batch helper's solves without retaining graphs."""
 
-    def __init__(self, bridge: Any) -> None:
+    def __init__(self, bridge: Any, objective: dict) -> None:
         self.bridge = bridge
+        self.objective = objective
         self.frames: list[ReferenceFrame] = []
         self.records: list[dict] = []
 
@@ -204,6 +265,7 @@ class _ObservedBatchBridge:
                 "frame_id": frame.frame_id,
                 "scc_iterations": int(metadata["scc_iterations"]),
                 "scc_status": 0,
+                **_solve_record(metadata, frame, self.objective),
             })
         return result
 
@@ -211,36 +273,65 @@ class _ObservedBatchBridge:
 def _validation(
     model: DeepXTBDPA4Model, bridge: Any, backend: XTBloomBackend,
     frames: list[ReferenceFrame],
+    objective: dict,
 ) -> dict[str, object]:
     # NN potential construction needs autograd even during evaluation.
     model.eval()
     records = []
+    force_errors = []
+    force_active = objective["force_weight"] > 0
     with torch.enable_grad():
         for frame in frames:
             started = time.perf_counter()
             result = bridge.self_consistent_torch(
                 _structure(frame), correction_model=model, backend=backend,
-                request_forces=False,
+                request_forces=force_active,
             )
             _check_result(result.metadata, frame)
             prediction = float(result.energy.detach().cpu())
             if not math.isfinite(prediction):
                 raise ValueError(f"{frame.frame_id}: nonfinite validation energy")
-            records.append({
+            row = {
                 "frame_id": frame.frame_id,
                 "energy_hartree": prediction,
                 "reference_energy_hartree": frame.energy,
                 "scc_iterations": int(result.metadata["scc_iterations"]),
                 "scc_status": 0,
                 "wall_seconds": time.perf_counter() - started,
-            })
+                **_solve_record(result.metadata, frame, objective),
+            }
+            if force_active:
+                if result.forces is None:
+                    raise ValueError(f"{frame.frame_id}: missing validation forces")
+                forces = result.forces.detach().cpu().numpy()
+                if (
+                    forces.shape != frame.positions.shape
+                    or not np.isfinite(forces).all()
+                ):
+                    raise ValueError(f"{frame.frame_id}: invalid validation forces")
+                force_errors.append((forces - frame.forces).reshape(-1))
+                row["forces_hartree_per_bohr"] = forces.tolist()
+                row["reference_forces_hartree_per_bohr"] = frame.forces.tolist()
+            records.append(row)
     errors = np.array([
         row["energy_hartree"] - row["reference_energy_hartree"] for row in records
     ])
     model.train()
+    energy_mse = float(np.mean(errors**2))
+    force_error = np.concatenate(force_errors) if force_active else None
+    force_mse = float(np.mean(force_error**2)) if force_active else 0.0
     return {
         "energy_mae_hartree": float(np.mean(np.abs(errors))),
         "energy_rmse_hartree": float(np.sqrt(np.mean(errors**2))),
+        "force_mae_hartree_per_bohr": (
+            float(np.mean(np.abs(force_error))) if force_active else None
+        ),
+        "force_rmse_hartree_per_bohr": math.sqrt(force_mse) if force_active else None,
+        "force_components": 0 if force_error is None else int(force_error.size),
+        "weighted_objective": (
+            objective["energy_weight"] * energy_mse
+            + objective["force_weight"] * force_mse
+        ),
         "expected": len(frames), "successful": len(records), "failed": 0,
         "coverage": len(records) / len(frames), "records": records,
     }
@@ -258,15 +349,22 @@ def run_training(
     library discovery. Injection is not exposed as a user-facing fallback.
     """
     config_path = Path(config_path).resolve()
-    config = _keys(json.loads(config_path.read_text()), {
+    raw_config = json.loads(config_path.read_text())
+    force_schema = (
+        isinstance(raw_config, dict)
+        and raw_config.get("format") == "deepxtb.scc_training"
+    )
+    config = _keys(raw_config, {
         "format", "version", "manifest", "splits", "inference", "head",
         "optimization", "calibration",
-    }, "training config")
+    } | ({"objective"} if force_schema else set()), "training config")
     if (
-        config["format"] != "deepxtb.energy_training"
+        config["format"] not in {"deepxtb.energy_training", "deepxtb.scc_training"}
         or type(config["version"]) is not int or config["version"] != 1
     ):
-        raise ValueError("unsupported energy-training configuration version")
+        raise ValueError("unsupported SCC-training configuration version")
+    objective = _objective(config)
+    force_active = objective["force_weight"] > 0
     head = _keys(config["head"], {
         "hidden_dim", "output_scale", "fit_element_constants",
     }, "head")
@@ -343,6 +441,18 @@ def run_training(
     by_id = {frame.frame_id: frame for frame in dataset}
     train = [by_id[frame_id] for frame_id in splits["train"]]
     validation = [by_id[frame_id] for frame_id in splits["validation"]]
+    if force_active:
+        for frame in train + validation:
+            if frame.forces is None:
+                raise ValueError(
+                    f"{frame.frame_id}: force supervision requires force labels"
+                )
+        warnings.warn(
+            "Force supervision uses 6 * natom displaced corrected SCC solves per "
+            "frame plus central and baseline solves. This is a small-system "
+            "numerical reference, not scalable analytic force training.",
+            UserWarning, stacklevel=2,
+        )
     random.seed(seed)
     np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
@@ -366,6 +476,7 @@ def run_training(
     resolved = {
         **config, "manifest": str(manifest), "splits": splits,
         "inference": inference_config.as_dict(),
+        **({"objective": objective} if force_schema else {}),
     }
     run_identity = {
         **identities,
@@ -383,7 +494,14 @@ def run_training(
         "library_identity": dict(library_identity),
         "scc_settings": dict(inference_config.scc_settings),
         "derivative_mode": "parameter_gradient_surrogate",
-        "objective": "mean_squared_total_energy_per_frame",
+        "objective": {
+            **objective,
+            "energy_normalization": "mean_squared_total_energy_per_frame",
+            "force_normalization": "mean_squared_error_per_real_cartesian_component",
+            "energy_loss_unit": "hartree^2",
+            "force_loss_unit": "(hartree/bohr)^2",
+            "selection": "weighted_validation_mse",
+        },
     }
     lock = Path(__file__).resolve().parent.parent / "uv.lock"
     run_identity["uv_lock_sha256"] = (
@@ -397,16 +515,26 @@ def run_training(
         "best_epoch": None, "failures": [], "scc_failures": [],
         "test_partition_used_for_training_or_selection": False,
         "scc_cost_contract": {
-            "differentiable_frame_native_solves": 2,
-            "explanation": "one corrected plus one callback-disabled baseline solve",
+            "differentiable_frame_native_solves": (
+                "2 + 6 * natom" if force_active else 2
+            ),
+            "explanation": (
+                "one corrected, one callback-disabled baseline, and 6*natom "
+                "displaced corrected solves per force-evaluated frame"
+                if force_active else
+                "one corrected plus one callback-disabled baseline solve"
+            ),
             "initial_calibration_baseline_solves": (
                 len(train) if calibration["enabled"] else 0
             ),
             "planned_native_solves": (
                 (len(train) if calibration["enabled"] else 0)
-                + 2 * epochs * (len(train) + len(validation))
+                + epochs * sum(
+                    2 + (6 * len(frame.atomic_numbers) if force_active else 0)
+                    for frame in train + validation
+                )
             ),
-            "no_force_stencils": True,
+            "no_force_stencils": not force_active,
         },
     }
     _write_json(output / "metrics.json", history)
@@ -418,7 +546,12 @@ def run_training(
         bundle = RadialInferenceBundle(model=model, config=inference_config)
         bridge = (
             bridge_factory(bundle, library_path) if bridge_factory is not None
-            else bundle.make_bridge(library_path=library_path)
+            else bundle.make_bridge(
+                library_path=library_path,
+                force_mode=objective["force_mode"],
+                force_parameter_gradient_mode=objective["force_parameter_gradient_mode"],
+                finite_difference_step=objective["finite_difference_step"],
+            )
         )
         backend = XTBloomBackend(sc_bridge=bridge)
         stage = "training-only initial calibration"
@@ -471,9 +604,10 @@ def run_training(
             "scc_settings": dict(inference_config.scc_settings), **identities,
         })
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-        observed = _ObservedBatchBridge(bridge)
+        observed = _ObservedBatchBridge(bridge, objective)
         generator = np.random.default_rng(seed)
         best_rmse = math.inf
+        best_objective = math.inf
         best_state = None
         for epoch in range(1, epochs + 1):
             started_epoch = time.perf_counter()
@@ -493,12 +627,20 @@ def run_training(
                 values = scc_train_batch_step(
                     model, observed, [_structure(frame) for frame in frames],
                     [frame.energy for frame in frames], optimizer,
-                    force_weight=0.0, backend=backend,
+                    target_forces=(
+                        [frame.forces for frame in frames] if force_active else None
+                    ),
+                    energy_weight=objective["energy_weight"],
+                    force_weight=objective["force_weight"], backend=backend,
                 )
                 if "first_update_model_sha256" not in history:
                     history["first_update_model_sha256"] = _model_identity(model)
                 batches.append({
                     "frame_ids": current_ids, **values,
+                    "force_components": (
+                        3 * sum(len(frame.atomic_numbers) for frame in frames)
+                        if force_active else 0
+                    ),
                     "scc_wall_seconds": observed.last_wall_seconds,
                     "scc_wall_seconds_per_frame_mean": (
                         observed.last_wall_seconds / len(frames)
@@ -506,12 +648,21 @@ def run_training(
                 })
             stage = f"epoch {epoch} validation"
             current_ids = splits["validation"]
-            validation_metrics = _validation(model, bridge, backend, validation)
+            validation_metrics = _validation(
+                model, bridge, backend, validation, objective
+            )
             mean_loss = sum(
                 row["energy_loss"] * len(row["frame_ids"]) for row in batches
             ) / len(train)
+            total_force_components = sum(row["force_components"] for row in batches)
+            mean_force_loss = (
+                sum(row["force_loss"] * row["force_components"] for row in batches)
+                / total_force_components if total_force_components else None
+            )
             history["epochs"].append({
                 "epoch": epoch, "training_energy_mse_hartree2": mean_loss,
+                "training_force_mse_hartree2_per_bohr2": mean_force_loss,
+                "training_force_components": total_force_components,
                 "training_expected": len(train), "training_successful": len(train),
                 "training_coverage": 1.0, "training_batches": batches,
                 "training_scc": list(observed.records),
@@ -523,7 +674,9 @@ def run_training(
                 * epochs
             )
             rmse = validation_metrics["energy_rmse_hartree"]
-            if rmse < best_rmse:
+            criterion = validation_metrics["weighted_objective"]
+            if criterion < best_objective:
+                best_objective = criterion
                 best_rmse = rmse
                 best_state = copy.deepcopy(model.state_dict())
                 history["best_epoch"] = epoch
@@ -543,6 +696,16 @@ def run_training(
         history["status"] = "PASS"
         history["wall_seconds"] = time.perf_counter() - started_run
         history["best_validation_rmse_hartree"] = best_rmse
+        history["best_validation_weighted_objective"] = best_objective
+        history["actual_native_solves"] = (
+            len(calibration_records) + sum(
+                row["total_scc_solves"]
+                for epoch_row in history["epochs"]
+                for row in (
+                    epoch_row["training_scc"] + epoch_row["validation"]["records"]
+                )
+            )
+        )
         history["bundle_sha256"] = {
             name: _sha256(_canonical({
                 file: _sha256((output / name / file).read_bytes())
@@ -576,7 +739,7 @@ def run_training(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", type=Path, help="versioned energy-training JSON")
+    parser.add_argument("config", type=Path, help="versioned SCC-training JSON")
     parser.add_argument(
         "--library", required=True, type=Path, help="CPU xTBloom library"
     )
@@ -587,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
             args.config, library_path=args.library, output=args.output
         )
     except Exception as error:
-        parser.exit(1, f"DeepXTB energy training: {error}\n")
+        parser.exit(1, f"DeepXTB SCC training: {error}\n")
     print(json.dumps({"status": result["status"], "best_epoch": result["best_epoch"]}))
     return 0
 
