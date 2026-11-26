@@ -192,7 +192,7 @@ def test_native_zero_observer_is_uncorrected_owned_and_feedback_distinct(
         ):
             snapshot = bridge.capture_baseline_snapshot(structure)
         identity = bridge.frozen_input_identity
-        assert snapshot.energy == pytest.approx(baseline.energy, abs=1e-10)
+        assert snapshot.energy == pytest.approx(baseline.energy, abs=1e-10, rel=0)
         assert snapshot.active_ao_counts == (4, 1, 1)
         assert snapshot.metadata["learned_potential_injected"] is False
         assert snapshot.metadata["scc_converged"] is True
@@ -212,7 +212,7 @@ def test_native_zero_observer_is_uncorrected_owned_and_feedback_distinct(
         )
         again = bridge.capture_baseline_snapshot(structure)
         np.testing.assert_allclose(
-            again.density_charge, snapshot.density_charge, atol=1e-10,
+            again.density_charge, snapshot.density_charge, atol=1e-10, rtol=0,
         )
         assert snapshot.sha256 == snapshot_hash
         with pytest.raises(ValueError, match="energy only"):
@@ -252,7 +252,7 @@ def test_native_zero_observer_is_uncorrected_owned_and_feedback_distinct(
     assert snapshot.sha256 == snapshot_hash
     np.testing.assert_allclose(
         snapshot.total_energy(model, structure, expected_identity=identity).item(),
-        frozen.energy.item(), atol=1e-14,
+        frozen.energy.item(), atol=1e-14, rtol=0,
     )
 
 
