@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from .scc_settings import temperature_in_hartree
+from .scc_settings import KELVIN_TO_HARTREE, temperature_in_hartree
 from .state import ChargeSpinCondition, validate_electronic_state
 
 
@@ -458,7 +458,7 @@ class XTBloomBackend:
         backend: str = "auto",
         cpu_threads: int | None = None,
         electronic_temperature: float | None = None,
-        electronic_temperature_unit: str = "hartree",
+        electronic_temperature_unit: str = "kelvin",
         energy_kind: str | None = None,
         max_scc_iterations: int | None = None,
         charge_tolerance: float | None = None,
@@ -503,6 +503,21 @@ class XTBloomBackend:
     def singlepoint(self, structure: StructureInput) -> BackendResult:
         """Run a base xTBloom energy/force/charge calculation."""
 
+        # The public Python API accepts Kelvin, whereas the private C bridge
+        # and our resolved internal setting use k_B T in Hartree.
+        native_temperature = temperature_in_hartree(
+            self.electronic_temperature, "hartree",
+        )
+        temperature_kelvin = native_temperature / KELVIN_TO_HARTREE
+        actual_energy_kind = (
+            "internal_energy" if native_temperature == 0
+            else "helmholtz_free_energy"
+        )
+        if self.energy_kind != actual_energy_kind:
+            raise ValueError(
+                f"public xTBloom energy_kind is {actual_energy_kind!r} at the "
+                "requested temperature"
+            )
         Calculator = self._import_xtbloom()
         condition = structure.condition
         with Calculator(
@@ -513,7 +528,7 @@ class XTBloomBackend:
             multiplicity=condition.multiplicity,
             backend=self.backend,
             cpu_threads=self.cpu_threads,
-            electronic_temperature=self.electronic_temperature,
+            electronic_temperature=temperature_kelvin,
             max_scc_iterations=self.max_scc_iterations,
             charge_tolerance=self.charge_tolerance,
             energy_tolerance=self.energy_tolerance,
@@ -546,7 +561,14 @@ class XTBloomBackend:
             metadata={
                 "method": self.method,
                 "backend": self.backend,
-                "electronic_temperature": self.electronic_temperature,
+                "electronic_temperature": temperature_kelvin,
+                "electronic_temperature_unit": "kelvin",
+                "native_electronic_temperature": native_temperature,
+                "native_electronic_temperature_unit": "hartree",
+                "energy_kind": actual_energy_kind,
+                "energy_unit": "hartree",
+                "position_unit": "bohr",
+                "force_unit": "hartree/bohr",
                 "charge": condition.charge,
                 "multiplicity": condition.multiplicity,
                 "scc_iterations": result.scc_iterations,

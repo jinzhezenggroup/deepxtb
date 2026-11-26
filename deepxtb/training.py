@@ -682,9 +682,10 @@ def scc_train_step(
     iterate, injects ``dE_NN/dD`` into the alpha/beta Hamiltonians, and returns
     a differentiable energy surrogate for the converged corrected energy.
     ``target_energy`` and ``target_forces`` are high-level *total* reference
-    values, not ``xTBloom`` correction labels.  Force training uses the
-    bridge's analytic callback derivative when ``force_mode="native"`` and
-    otherwise falls back to central-difference complete-SCC energies.
+    values, not ``xTBloom`` correction labels. CPU force training differentiates
+    complete-SCC central differences in both forward modes. Selecting
+    ``force_mode="native"`` preserves the native analytic forward force while
+    using the difference graph for its parameter derivative.
 
     Parameters
     ----------
