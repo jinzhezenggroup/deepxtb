@@ -376,16 +376,39 @@ and charge/multiplicity states, resolved SCC settings, and a name/version
 library identity in `metadata.json`. Numeric model tensors are stored in
 `weights.npz` with `allow_pickle=False` loading.
 
-Use `RadialInferenceConfig` to record the resolved configuration and set
-`projection_id="native-shell-v1"` with
-`projection_parameters={"shell_sizes": [..]}`. The fused electronic width is
-exactly twice the sum of those shell sizes; save/load and density inference
-reject any mismatch. Load it with `load_radial_inference_bundle` and call
-`predict_from_features` or `correction_from_density`. The loader reconstructs
-only the built-in radial geometry and the declared native-shell PDM spectrum.
+Version 2 adds the smooth-trace reference. Set `descriptor_parameters` to the
+exact `scale`, `charge_orders` and `spin_orders` used by training, and pair
+`pdm-smooth-trace-v2` with `native-shell-active-ao-v2` for mixed AO counts.
+`projection_parameters={"shell_sizes": [4]}` declares the storage width;
+smooth electronic width is the number of charge plus spin orders per shell.
+Legacy spectrum width remains twice the sum of shell sizes. Version 1
+spectrum bundles remain readable, with their original explicit configuration.
+Load with `load_radial_inference_bundle` and use `correction_from_density`
+(supply `active_ao_counts` for V2), or `predict_from_features` (supply the
+matching `descriptor_id` for smooth precomputed features).
 It rejects unknown representations, malformed tensor names/shapes/dtypes,
 object arrays, unsupported charge/multiplicity states, non-finite runtime
 inputs, path-only library identities, and CUDA devices.
+
+For real zero-temperature CPU SCC, record `library_identity.library_sha256`
+from `inspect_native_library` alongside the library name/version and optional
+published source/header identity. `bundle.make_bridge(library_path=...)`
+requires the selected file hash to match and pass the C ABI preflight. It
+reconstructs the model, radial cutoff, projection width, CPU thread count,
+temperature units and SCC tolerances. A feature-only legacy bundle without
+that hash cannot establish a native deployment contract. For one structure:
+
+```python
+bundle = load_radial_inference_bundle("best")
+result = bundle.self_consistent(structure, library_path=library)
+print(result.energy.item(), result.metadata["scc_converged"])
+```
+
+This entry point computes energy only. Reuse a `make_bridge` result and close
+it explicitly for repeated calculations. The bundle's `validate_structure`
+checks the declared element/state domain before native dispatch. It preserves
+the stationary parameter-gradient surrogate's limitations; no general state
+or higher derivative follows from reloading an energy model.
 
 This bundle is a CPU FP32/FP64 inference format for the radial reference path.
 The `deeptab-108-v1` representation is not serialized by this format until its
@@ -479,7 +502,7 @@ The V2 bridge requires CPU SCC and CPU model tensors, and the CUDA device
 evaluator rejects either smooth descriptor. This experimental reference does
 not establish analytic force training, full DPA4, or CUDA capability.
 
-The safe radial inference bundle remains spectrum-only. Its exporter rejects
-smooth-trace models and mismatched projection identities before writing files,
-even when feature widths agree. Smooth configuration is retained by the separate
-training checkpoint; safe smooth-trace inference bundles remain unsupported.
+The version 2 safe radial inference bundle preserves this smooth configuration
+and rejects mismatched projection identities, scales or power orders even when
+feature widths agree. External geometry callables, CUDA deployment and force
+training are outside its supported reconstruction contract.
