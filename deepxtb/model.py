@@ -333,6 +333,7 @@ class DeepXTBDPA4Model(nn.Module):
         density_charge: torch.Tensor | None = None,
         density_spin: torch.Tensor | None = None,
         overlap_shells: Sequence[torch.Tensor] | None = None,
+        active_ao_counts: Sequence[int] | None = None,
         atom_mask: torch.Tensor | None = None,
         descriptor_id: str | None = None,
     ) -> torch.Tensor:
@@ -349,6 +350,7 @@ class DeepXTBDPA4Model(nn.Module):
                 overlap_shells,
                 density_spin,
                 config=self.descriptor_config,
+                active_ao_counts=active_ao_counts,
             )
             electronic_features = descriptor.fused
             if (
@@ -359,6 +361,8 @@ class DeepXTBDPA4Model(nn.Module):
                     "descriptor_id does not match the generated density descriptor"
                 )
             descriptor_id = descriptor.config.descriptor_id
+        elif active_ao_counts is not None:
+            raise ValueError("active_ao_counts applies only to density inputs")
         return self.forward_from_features(
             geometry_features,
             electronic_features,
@@ -377,6 +381,7 @@ class DeepXTBDPA4Model(nn.Module):
         overlap_shells: Sequence[torch.Tensor],
         density_spin: torch.Tensor | None = None,
         *,
+        active_ao_counts: Sequence[int] | None = None,
         atom_mask: torch.Tensor | None = None,
         create_graph: bool = False,
         detach_density: bool = True,
@@ -418,6 +423,7 @@ class DeepXTBDPA4Model(nn.Module):
             overlap_shells,
             spin_density,
             config=self.descriptor_config,
+            active_ao_counts=active_ao_counts,
         )
         energy = self.forward(
             geometry_features,

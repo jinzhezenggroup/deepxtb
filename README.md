@@ -442,11 +442,32 @@ not introduce eigenvalue sorting and alpha/beta exchange remains invariant.
 The configuration records separate projection and descriptor identities,
 normalization scale, power orders, shell sizes, and output width in callback
 metadata. Set the model electronic width to len(charge_orders) + len(spin_orders)
-per declared projection shell. The smooth reference currently requires
-projection_mode="native-shell" and the native-shell-v1 projection identity;
-NativeSCCBridge rejects cuda-device requests instead of switching
-representations silently. This is a CPU reference representation and does not
-claim full DPA4 or CUDA support.
+per declared projection shell. For molecules with different per-atom AO counts,
+select the active AO convention explicitly:
+
+```python
+config = PDMDescriptorConfig(
+    mode="smooth_trace", projection_id="native-shell-active-ao-v2", scale=4.0
+)
+model = DeepXTBDPA4Model(19, 8, descriptor_config=config).double()
+bridge = NativeSCCBridge(model, native_backend="cpu", projection_mode="native-shell")
+```
+
+`pdm-smooth-trace-v2` groups each atom's native overlap columns in native shell
+order and uses their actual count to normalize charge and spin traces. Extra
+columns are masked in the projected density and carry zero coordinate
+derivative. Increasing the storage width with `projection_width` leaves the
+descriptor unchanged for fixed active columns and densities. The callback
+reports `active_ao_counts` in atom order alongside `shell_sizes` (the storage
+width). Direct density calls supply the counts explicitly and can share one
+projection layout across leading density batch axes. Native ragged batches
+build the layout separately for each member.
+
+The original `native-shell-v1` / `pdm-smooth-trace-v1` keeps its uniform-width
+normalization and rejects mixed AO counts and storage padding in native SCC.
+The V2 bridge requires CPU SCC and CPU model tensors, and the CUDA device
+evaluator rejects either smooth descriptor. This experimental reference does
+not establish analytic force training, full DPA4, or CUDA capability.
 
 The safe radial inference bundle remains spectrum-only. Its exporter rejects
 smooth-trace models and mismatched projection identities before writing files,

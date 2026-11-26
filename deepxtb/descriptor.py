@@ -10,12 +10,14 @@ once the native density export is available.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Literal, Mapping, Sequence
 
 import torch
 
 TensorLike = torch.Tensor
 DescriptorMode = Literal["spectrum", "smooth_trace"]
+NATIVE_SHELL_ACTIVE_AO_PROJECTION = "native-shell-active-ao-v2"
 
 
 @dataclass(frozen=True)
@@ -29,8 +31,9 @@ class PDMDescriptorConfig:
     leaves the representation unchanged.
 
     projection_id identifies the AO/projection convention independently of
-    descriptor_id. The native callback currently supports the native-shell-v1
-    projection for this smooth reference mode.
+    descriptor_id. The legacy smooth descriptor normalizes by the stored
+    shell width. The native-shell-active-ao-v2 projection selects the V2
+    descriptor, which normalizes by each atom's physical AO count.
     """
 
     mode: DescriptorMode = "spectrum"
@@ -48,9 +51,17 @@ class PDMDescriptorConfig:
             )
         if not isinstance(self.projection_id, str) or not self.projection_id:
             raise ValueError("projection_id must be a non-empty string")
+        if self.uses_active_ao_counts and self.mode != "smooth_trace":
+            raise ValueError(
+                f"projection_id={self.projection_id!r} requires mode='smooth_trace'"
+            )
         canonical_descriptor_id = {
             "spectrum": "pdm-spectrum-v1",
-            "smooth_trace": "pdm-smooth-trace-v1",
+            "smooth_trace": (
+                "pdm-smooth-trace-v2"
+                if self.uses_active_ao_counts
+                else "pdm-smooth-trace-v1"
+            ),
         }[self.mode]
         descriptor_id = self.descriptor_id
         if descriptor_id is None:
@@ -77,6 +88,12 @@ class PDMDescriptorConfig:
             if len(set(normalized)) != len(normalized):
                 raise ValueError(f"{name} must not contain duplicate orders")
             object.__setattr__(self, name, tuple(normalized))
+
+    @property
+    def uses_active_ao_counts(self) -> bool:
+        """Whether the projection declares per-atom active AO columns."""
+
+        return self.projection_id == NATIVE_SHELL_ACTIVE_AO_PROJECTION
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> "PDMDescriptorConfig":
@@ -181,6 +198,7 @@ def _normalized_trace_powers(
     *,
     scale: float,
     even: bool = False,
+    active_ao_counts: TensorLike | None = None,
 ) -> TensorLike:
     """Return normalized traces of selected integer powers without eigensolves."""
 
@@ -188,12 +206,13 @@ def _normalized_trace_powers(
     max_exponent = max(exponents)
     normalized = matrix / scale
     power = normalized
+    normalizer = matrix.shape[-1] if active_ao_counts is None else active_ao_counts
     traces: dict[int, TensorLike] = {}
     for exponent in range(1, max_exponent + 1):
         if exponent in exponents:
             traces[exponent] = torch.diagonal(
                 power, dim1=-2, dim2=-1
-            ).sum(dim=-1) / matrix.shape[-1]
+            ).sum(dim=-1) / normalizer
         if exponent != max_exponent:
             power = torch.matmul(power, normalized)
     return torch.stack([traces[exponent] for exponent in exponents], dim=-1)
@@ -203,18 +222,26 @@ def _smooth_trace_features(
     projected_charge: Sequence[TensorLike],
     projected_spin: Sequence[TensorLike],
     config: PDMDescriptorConfig,
+    active_ao_counts: TensorLike | None,
 ) -> tuple[TensorLike, TensorLike]:
     """Build the smooth trace charge and even-power spin branches."""
 
     charge = [
         _normalized_trace_powers(
-            matrix, config.charge_orders, scale=config.scale
+            matrix,
+            config.charge_orders,
+            scale=config.scale,
+            active_ao_counts=active_ao_counts,
         )
         for matrix in projected_charge
     ]
     spin = [
         _normalized_trace_powers(
-            matrix, config.spin_orders, scale=config.scale, even=True
+            matrix,
+            config.spin_orders,
+            scale=config.scale,
+            even=True,
+            active_ao_counts=active_ao_counts,
         )
         for matrix in projected_spin
     ]
@@ -230,16 +257,20 @@ class PDMDescriptor:
     fused: TensorLike
     config: PDMDescriptorConfig = field(default_factory=PDMDescriptorConfig)
     shell_sizes: tuple[int, ...] = ()
+    active_ao_counts: tuple[int, ...] | None = None
 
     @property
     def metadata(self) -> dict[str, object]:
         """Return explicit representation metadata for callbacks and reports."""
 
-        return {
+        metadata = {
             **self.config.to_dict(),
             "shell_sizes": list(self.shell_sizes),
             "output_width": int(self.fused.shape[-1]),
         }
+        if self.active_ao_counts is not None:
+            metadata["active_ao_counts"] = list(self.active_ao_counts)
+        return metadata
 
 
 def make_charge_spin_descriptor(
@@ -248,6 +279,7 @@ def make_charge_spin_descriptor(
     density_spin: TensorLike | None = None,
     *,
     config: PDMDescriptorConfig | None = None,
+    active_ao_counts: Sequence[int] | None = None,
 ) -> PDMDescriptor:
     """Return differentiable charge/spin projected-density descriptors.
 
@@ -256,6 +288,11 @@ def make_charge_spin_descriptor(
     P_spin @ P_spin so exchanging alpha and beta labels does not change the
     energy model's inputs. config.mode="smooth_trace" instead uses normalized
     traces of integer powers and never calls an eigensolver.
+
+    The V2 native-shell representation takes one projection with active
+    columns first in native shell order. Its per-atom active AO counts are
+    shared across any leading density batch dimensions. Inactive columns
+    have no contribution to the descriptor or its derivatives.
     """
 
     density_charge = _as_float_tensor(density_charge)
@@ -271,12 +308,40 @@ def make_charge_spin_descriptor(
     config = PDMDescriptorConfig() if config is None else config
     if not isinstance(config, PDMDescriptorConfig):
         raise TypeError("config must be a PDMDescriptorConfig or None")
+    counts: tuple[int, ...] | None = None
+    count_tensor = None
+    if config.uses_active_ao_counts:
+        if active_ao_counts is None or len(overlap_shells) != 1:
+            raise ValueError(
+                f"{config.projection_id} requires active_ao_counts and one projection"
+            )
+        overlap = _as_float_tensor(overlap_shells[0], reference=density_charge)
+        if overlap.ndim != 3:
+            raise ValueError("overlap must have shape (nao, natom, padded_width)")
+        _, atom_count, padded_width = overlap.shape
+        if len(active_ao_counts) != atom_count or any(
+            isinstance(count, bool)
+            or not isinstance(count, Integral)
+            or not 1 <= count <= padded_width
+            for count in active_ao_counts
+        ):
+            raise ValueError(
+                "active_ao_counts must provide one integer from 1 to "
+                f"{padded_width} for each of the {atom_count} atoms"
+            )
+        counts = tuple(int(count) for count in active_ao_counts)
+        count_tensor = torch.as_tensor(counts, device=overlap.device, dtype=torch.long)
+        columns = torch.arange(padded_width, device=overlap.device)
+        active = columns < count_tensor[:, None]
+        overlap_shells = (overlap.masked_fill(~active, 0.0),)
+    elif active_ao_counts is not None:
+        raise ValueError(f"{config.projection_id} does not accept active_ao_counts")
     projected_charge = projected_density(density_charge, overlap_shells)
     projected_spin = projected_density(density_spin, overlap_shells)
     shell_sizes = tuple(int(matrix.shape[-1]) for matrix in projected_charge)
     if config.mode == "smooth_trace":
         charge, spin = _smooth_trace_features(
-            projected_charge, projected_spin, config
+            projected_charge, projected_spin, config, count_tensor
         )
     else:
         charge = _shell_eigenvalues(projected_charge)
@@ -299,4 +364,5 @@ def make_charge_spin_descriptor(
         fused=fused,
         config=config,
         shell_sizes=shell_sizes,
+        active_ao_counts=counts,
     )
