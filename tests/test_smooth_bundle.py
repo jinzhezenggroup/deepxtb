@@ -98,9 +98,11 @@ def test_smooth_round_trip_density_potentials(tmp_path, projection_id):
     assert bundle.model.descriptor_config == model.descriptor_config
     assert bundle.model.output_scale == model.output_scale
     torch.testing.assert_close(bundle.model.element_constants, model.element_constants)
-    numbers = torch.tensor([8, 1, 1])
-    positions = torch.tensor([[0., 0, 0], [1.81, 0, 0], [-.45, 1.75, 0]])
-    density = torch.eye(6, dtype=torch.float64)
+    numbers = torch.tensor([[8, 1, 1]])
+    positions = torch.tensor(
+        [[[0., 0, 0], [1.81, 0, 0], [-.45, 1.75, 0]]], dtype=torch.float64
+    )
+    density = torch.eye(6, dtype=torch.float64).unsqueeze(0)
     overlap = torch.randn(6, 3, 4, dtype=torch.float64)
     counts = [4, 1, 1] if projection_id.endswith("v2") else None
     expected = model.correction_from_density(
