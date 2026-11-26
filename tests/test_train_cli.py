@@ -76,6 +76,8 @@ class FakeSCC:
                 "internal_energy"
             ),
             "energy_unit": "hartree", "native_electronic_temperature": 0.0,
+            "scc_backend": "cpu", "native_precision": "float64",
+            "nn_device": str(next(self.model.parameters()).device),
         })
 
     def self_consistent_torch_batch(self, structures, **kwargs):
@@ -163,6 +165,12 @@ def test_fake_cli_multiple_epochs_and_reload(tmp_path, monkeypatch):
     ]) == 0
     history = json.loads((output / "metrics.json").read_text())
     assert history["status"] == "PASS"
+    assert history["identity"]["execution"]["route"] == "cpu_reference"
+    assert history["identity"]["execution"]["actual_nn_device"] == "cpu"
+    evidence = history["training_device_evidence"]
+    assert evidence["parameter_devices"] == evidence["gradient_devices"] == ["cpu"]
+    assert evidence["checked_optimizer_steps"] == 3
+    assert evidence["active_gradient_parameters"] > 0
     assert len(history["epochs"]) == 3
     assert history["parameter_changes_l2"]["electronic_encoder"] > 0
     assert history["parameter_changes_l2"]["fitting"] > 0
@@ -296,3 +304,146 @@ def test_calibration_disabled_is_explicit_and_does_not_run_baselines(tmp_path):
     calibration = json.loads((tmp_path / "run/initial_calibration.json").read_text())
     assert calibration["fitted"] is False
     assert calibration["offsets_hartree"] == {}
+
+
+def test_missing_cuda_fails_before_native_or_output(tmp_path, monkeypatch):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload.pop("execution")  # No device configuration means GPU required.
+    config_path.write_text(json.dumps(payload))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unavailable GPU must fail before native library discovery")
+
+    monkeypatch.setattr(train_cli, "inspect_native_library", forbidden)
+    with pytest.raises(ValueError, match="CUDA is unavailable"):
+        train_cli.run_training(
+            config_path, library_path="unused", output=tmp_path / "run"
+        )
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("execution", [
+    None,
+    {"nn_device": "mps", "scc_backend": "cpu"},
+    {"nn_device": "cpu:0", "scc_backend": "cpu"},
+    {"nn_device": "cpu", "scc_backend": "cuda"},
+    {"nn_device": "cpu", "scc_backend": "cpu", "fallback": "cpu"},
+    {"nn_device": 0, "scc_backend": "cpu"},
+])
+def test_unsupported_execution_cannot_reach_native(tmp_path, execution):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload["execution"] = execution
+    config_path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="execution"):
+        train_cli.run_training(
+            config_path, library_path="unused", output=tmp_path / "run"
+        )
+    assert not (tmp_path / "run").exists()
+
+
+def test_unavailable_cuda_index_fails_before_native(tmp_path, monkeypatch):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload["execution"] = {"nn_device": "cuda:3", "scc_backend": "cpu"}
+    config_path.write_text(json.dumps(payload))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="device index is unavailable"):
+        train_cli.run_training(
+            config_path, library_path="unused", output=tmp_path / "run"
+        )
+
+
+@pytest.mark.parametrize("energy_weight", [0.0, 1.0])
+def test_gpu_force_objectives_fail_before_cuda_or_native(tmp_path, energy_weight):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload["format"] = "deepxtb.scc_training"
+    payload["execution"] = {"nn_device": "cuda", "scc_backend": "cpu"}
+    payload["objective"] = {
+        "energy_weight": energy_weight, "force_weight": 0.1,
+        "force_mode": "native",
+        "force_parameter_gradient_mode": "finite_difference_total_scc",
+        "finite_difference_step": 1e-4,
+    }
+    config_path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="GPU force training is unsupported"):
+        train_cli.run_training(
+            config_path, library_path="unused", output=tmp_path / "run"
+        )
+    assert not (tmp_path / "run").exists()
+
+
+def test_replay_resolves_execution_instead_of_trusting_saved_observation(tmp_path):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload["execution"].update({
+        "actual_nn_device": "cuda:99", "actual_scc_backend": "cuda",
+    })
+    config_path.write_text(json.dumps(payload))
+    result, _ = _run(config_path, tmp_path / "run")
+    execution = result["identity"]["execution"]
+    assert execution["nn_device"] == execution["actual_nn_device"] == "cpu"
+    assert execution["actual_scc_backend"] == "cpu"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("supported_atomic_numbers", [1, 8, 16]),
+    ("supported_states", [[0, 1], [1, 2]]),
+])
+def test_gpu_domain_rejects_undeclared_chemistry(tmp_path, monkeypatch, key, value):
+    config_path = _setup(tmp_path / "input")
+    payload = json.loads(config_path.read_text())
+    payload["execution"] = {"nn_device": "cuda", "scc_backend": "cpu"}
+    payload["inference"][key] = value
+    config_path.write_text(json.dumps(payload))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="HCNO neutral-singlet"):
+        _run(config_path, tmp_path / "run")
+    assert not (tmp_path / "run").exists()
+
+
+def test_shared_scc_checker_preserves_historical_offline_contract(tmp_path):
+    config_path = _setup(tmp_path / "input")
+    manifest = json.loads(config_path.read_text())["manifest"]
+    frame = next(iter(train_cli.load_reference_dataset(manifest)))
+    metadata = {
+        "scc_validation": "strict", "scc_valid": True,
+        "scc_converged": True, "scc_status": 0, "scc_iterations": 3,
+        "energy_kind": "internal_energy", "energy_unit": "hartree",
+        "native_electronic_temperature": 0.0,
+    }
+    # Old offline CPU records remain evaluable; they cannot establish the new
+    # optimizer's explicit NN/SCC execution contract.
+    train_cli._check_result(metadata, frame)
+    with pytest.raises(ValueError, match="actual NN/SCC execution"):
+        train_cli._check_result(metadata, frame, nn_device=torch.device("cpu"))
+    metadata["scc_converged"] = False
+    with pytest.raises(SCCValidationError, match="scc_converged=False"):
+        train_cli._check_result(metadata, frame)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("nn_device", "cuda:0"),
+    ("scc_backend", "cuda"),
+    ("native_precision", "float32"),
+])
+def test_trainer_scc_checker_requires_matching_observed_execution(tmp_path, key, value):
+    config_path = _setup(tmp_path / "input")
+    manifest = json.loads(config_path.read_text())["manifest"]
+    frame = next(iter(train_cli.load_reference_dataset(manifest)))
+    metadata = {
+        "scc_validation": "strict", "scc_valid": True,
+        "scc_converged": True, "scc_status": 0, "scc_iterations": 3,
+        "energy_kind": "internal_energy", "energy_unit": "hartree",
+        "native_electronic_temperature": 0.0,
+        "nn_device": "cpu", "scc_backend": "cpu", "native_precision": "float64",
+    }
+    metadata[key] = value
+    with pytest.raises(ValueError, match="actual NN/SCC execution"):
+        train_cli._check_result(metadata, frame, nn_device=torch.device("cpu"))

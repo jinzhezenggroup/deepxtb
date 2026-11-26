@@ -511,14 +511,44 @@ class NativeSCCBridge(SCCBridge):
     def _check_active_ao_devices(
         model: DeepXTBDPA4Model, native_backend: str
     ) -> None:
-        if model.descriptor_config.uses_active_ao_counts and (
-            native_backend != "cpu"
-            or any(parameter.device.type != "cpu" for parameter in model.parameters())
+        if not model.descriptor_config.uses_active_ao_counts:
+            return
+        if native_backend != "cpu":
+            raise ValueError(
+                f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU native SCC"
+            )
+        parameter = next(model.parameters())
+        tensors = (*model.parameters(), *model.buffers())
+        if parameter.device.type not in {"cpu", "cuda"} or any(
+            value.device != parameter.device for value in tensors
         ):
             raise ValueError(
-                f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU native SCC "
-                "and CPU model parameters"
+                f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU or CUDA "
+                "model tensors on one device"
             )
+        if any(
+            value.is_floating_point() and value.dtype != parameter.dtype
+            for value in tensors
+        ):
+            raise ValueError("active-AO model tensors must share one floating dtype")
+        if parameter.device.type == "cuda" and parameter.dtype != torch.float64:
+            raise ValueError("CUDA active-AO models require FP64 model tensors")
+
+    @staticmethod
+    def _callback_input_tensor(
+        array: np.ndarray, *, device: torch.device, dtype: torch.dtype,
+        retain: bool = False,
+    ) -> torch.Tensor:
+        """Stage host ABI input synchronously and own every retained snapshot.
+
+        CPU tensors can alias native buffers, so retained CPU inputs must be
+        copied. CUDA copies already own their storage, but remain blocking:
+        xTBloom is allowed to reuse the ABI buffer as soon as this callback
+        returns. No detached host intermediate participates in the NN graph.
+        """
+
+        source = array.copy() if retain and device.type == "cpu" else array
+        return torch.as_tensor(source).to(device=device, dtype=dtype)
 
     @staticmethod
     def _load_library(
@@ -1112,13 +1142,9 @@ class NativeSCCBridge(SCCBridge):
             # SCC solve or release it when the context closes.  Only the
             # retained energy graph crosses that callback lifetime, so give it
             # an owned snapshot without copying short-lived callback inputs.
-            density_source = (
-                density_array.copy()
-                if phase == _PHASE_ENERGY and self._retain_energy_graph
-                else density_array
-            )
-            density_tensor = torch.as_tensor(
-                density_source, device=device, dtype=dtype
+            density_tensor = self._callback_input_tensor(
+                density_array, device=device, dtype=dtype,
+                retain=phase == _PHASE_ENERGY and self._retain_energy_graph,
             ).unsqueeze(0)
             if phase == _PHASE_ENERGY and self._retain_energy_graph:
                 # Keep the converged density as a live leaf for callers that
@@ -1141,7 +1167,7 @@ class NativeSCCBridge(SCCBridge):
                     else np.zeros((nao, nao), dtype=np.float64)
                 )
             overlap_tensors = [
-                torch.as_tensor(value, device=device, dtype=dtype)
+                self._callback_input_tensor(value, device=device, dtype=dtype)
                 for value in overlap_shell_arrays
             ]
             if getattr(self, "_capture_baseline_inputs", False):
@@ -1526,6 +1552,7 @@ class NativeSCCBridge(SCCBridge):
                 "method": "GFN2-xTB",
                 **settings.as_dict(),
                 "model_dtype": str(next(self.model.parameters()).dtype),
+                "nn_device": str(next(self.model.parameters()).device),
                 "representation": self.model.descriptor_config.to_dict(),
                 "projection_mode": self.projection_mode,
                 "backend": self.native_backend,
@@ -2112,6 +2139,16 @@ class NativeSCCBridge(SCCBridge):
                 "NativeSCCBridge was initialized with a different correction model"
             )
         self._check_backend(backend, training=True)
+        self._check_active_ao_devices(self.model, self.native_backend)
+        if (
+            request_forces
+            and self.model.descriptor_config.uses_active_ao_counts
+            and next(self.model.parameters()).device.type == "cuda"
+        ):
+            raise ValueError(
+                "CUDA smooth V2 force training is unsupported until its "
+                "force-loss parameter derivatives are validated (issue #116 Slice C)"
+            )
         if self.native_backend == "cuda-device":
             if self.device_training:
                 if request_forces:

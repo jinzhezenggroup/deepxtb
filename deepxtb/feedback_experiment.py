@@ -487,6 +487,18 @@ def run_experiment(config_path, *, library, output):
         or not training["calibration"]["enabled"]
     ):
         raise ValueError("feedback experiment requires calibrated energy training")
+    # This fixed-density comparison remains an explicit CPU reference study.
+    # Preserve historical study configs while recording that route; an explicit
+    # GPU request cannot silently enter the CPU-only frozen-baseline workflow.
+    execution = training.setdefault(
+        "execution", {"nn_device": "cpu", "scc_backend": "cpu"}
+    )
+    if (
+        not isinstance(execution, dict)
+        or execution.get("nn_device") != "cpu"
+        or execution.get("scc_backend") != "cpu"
+    ):
+        raise ValueError("feedback experiment requires CPU reference execution")
     training["manifest"] = str((training_path.parent / training["manifest"]).resolve())
     if training["splits"] != "manifest":
         training["splits"] = str((training_path.parent / training["splits"]).resolve())
