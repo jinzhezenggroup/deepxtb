@@ -271,6 +271,8 @@ class NativeSCCBridge(SCCBridge):
     context while explicitly routing callback-enabled synchronous SCC through
     its context-owned CPU cache.  This is a correctness prototype (the CUDA
     SCC graph is not entered) and asynchronous enqueue is rejected for it.
+    Its uncorrected reference uses a separate CPU context from the same loaded
+    library, so disabling the correction cannot switch the baseline to CUDA.
     ``projection_mode="deeptab"`` selects the 108-function fixed s/p/d basis
     used by DeepATB; ``"auto"`` selects it for a 216-dimensional charge+spin
     model and otherwise retains the legacy shell-aware projection.
@@ -387,6 +389,15 @@ class NativeSCCBridge(SCCBridge):
             raise ValueError(
                 "device_training=True requires native_backend='cuda-device'"
             )
+        if (
+            native_backend == "cuda-host-staged"
+            and os.environ.get("XTBLOOM_CPU_ISA") != "baseline"
+        ):
+            raise ValueError(
+                "cuda-host-staged requires XTBLOOM_CPU_ISA=baseline so its "
+                "CPU-cache correction and same-library CPU baseline use the "
+                "same CPU ISA; unset/auto or other ISA selections are unsupported"
+            )
         if finite_difference_step <= 0.0 or not np.isfinite(finite_difference_step):
             raise ValueError("finite_difference_step must be finite and positive")
         self.model = model
@@ -435,16 +446,27 @@ class NativeSCCBridge(SCCBridge):
         )
         self._configure_library()
         self._callback = _CallbackType(self._callback_entry)
-        self._context = self._create_context()
+        self._context: ctypes.c_void_p | None = None
+        self._baseline_context: ctypes.c_void_p | None = None
         self._device_parameter_array: np.ndarray | None = None
         self._device_model_spec: _DeviceModel | None = None
-        if self.native_backend == "cuda-device":
-            self._install_device_model(training=self.device_training)
-        else:
-            status = self._library.xtbloom_context_set_external_energy_callback(
-                self._context, self._callback, None
-            )
-            self._check_status(status, "installing DeepXTB callback")
+        try:
+            self._context = self._create_context()
+            if self.native_backend == "cuda-device":
+                self._install_device_model(training=self.device_training)
+            else:
+                status = self._library.xtbloom_context_set_external_energy_callback(
+                    self._context, self._callback, None
+                )
+                self._check_status(status, "installing DeepXTB callback")
+            if self.native_backend == "cuda-host-staged":
+                # Callback-free CUDA contexts dispatch to CUDA SCC, whereas
+                # corrected host staging uses CPU SCC. Never subtract those
+                # different routes to obtain a correction energy.
+                self._baseline_context = self._create_context(backend=_BACKEND_CPU)
+        except Exception:
+            self.close()
+            raise
 
     @property
     def calculation_settings(self) -> SCCSettings:
@@ -671,23 +693,27 @@ class NativeSCCBridge(SCCBridge):
             )
         return gradient
 
-    def _create_context(self) -> ctypes.c_void_p:
+    def _create_context(self, *, backend: int | None = None) -> ctypes.c_void_p:
         options = _ContextOptions()
         status = self._library.xtbloom_context_options_init(
             ctypes.byref(options), ctypes.sizeof(options)
         )
         self._check_status(status, "initializing xTBloom context options")
-        options.backend = (
-            _BACKEND_CUDA
-            if self.native_backend in {"cuda-host-staged", "cuda-device"}
-            else _BACKEND_CPU
-        )
+        if backend is None:
+            backend = (
+                _BACKEND_CUDA
+                if self.native_backend in {"cuda-host-staged", "cuda-device"}
+                else _BACKEND_CPU
+            )
+        options.backend = backend
         options.cpu_threads = self.cpu_threads
         context = ctypes.c_void_p()
         status = self._library.xtbloom_context_create(
             ctypes.byref(options), ctypes.byref(context)
         )
-        self._check_status(status, "creating xTBloom context")
+        self._check_status(status, f"creating xTBloom context (backend={options.backend})")
+        if not context:
+            raise RuntimeError("xTBloom returned a null context after successful creation")
         return context
 
     def _check_status(self, status: int, operation: str) -> None:
@@ -1306,6 +1332,10 @@ class NativeSCCBridge(SCCBridge):
 
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
+        baseline_cpu = self.native_backend == "cuda-host-staged" and not callback_enabled
+        context = self._baseline_context if baseline_cpu else self._context
+        if context is None:
+            raise RuntimeError("host-staged same-library CPU baseline context unavailable")
         if callback_enabled:
             self._check_active_ao_devices(self.model, self.native_backend)
 
@@ -1380,11 +1410,11 @@ class NativeSCCBridge(SCCBridge):
             self._set_device_model(callback_enabled)
         elif callback_enabled:
             self._set_callback(True)
-        else:
+        elif not baseline_cpu:
             self._set_callback(False)
         try:
             status = self._library.xtbloom_compute(
-                self._context,
+                context,
                 ctypes.byref(batch),
                 ctypes.byref(options),
                 ctypes.byref(result),
@@ -1451,10 +1481,16 @@ class NativeSCCBridge(SCCBridge):
                 "representation": self.model.descriptor_config.to_dict(),
                 "projection_mode": self.projection_mode,
                 "backend": self.native_backend,
+                "context_backend": (
+                    "cpu" if self.native_backend == "cpu" or baseline_cpu else "cuda"
+                ),
+                "native_precision": "float64",
                 "scc_backend": (
                     "cpu"
-                    if self.native_backend == "cpu"
+                    if self.native_backend == "cpu" or baseline_cpu
                     else "cuda-device"
+                    if self.native_backend == "cuda-device" and callback_enabled
+                    else "cuda"
                     if self.native_backend == "cuda-device"
                     else "cpu-host-staged"
                 ),
@@ -1475,7 +1511,9 @@ class NativeSCCBridge(SCCBridge):
                     if request_forces and callback_enabled
                     else None
                 ),
-                "callback_metadata": dict(self._last_callback_metadata),
+                "callback_metadata": (
+                    dict(self._last_callback_metadata) if callback_enabled else {}
+                ),
                 "scc_validation": (
                     "diagnostic-only" if diagnostic_only else "strict"
                 ),
@@ -1631,6 +1669,7 @@ class NativeSCCBridge(SCCBridge):
             corrected.metadata.update(
                 {
                     "base_energy": baseline.energy,
+                    **self._baseline_provenance(baseline),
                     "correction_energy": corrected.energy - baseline.energy,
                     "charge": structure.charge,
                     "multiplicity": structure.multiplicity,
@@ -1716,6 +1755,7 @@ class NativeSCCBridge(SCCBridge):
             metadata.update(
                 {
                     "base_energy": baseline.energy,
+                    **self._baseline_provenance(baseline),
                     "correction_energy": corrected.energy - baseline.energy,
                     "charge": structure.charge,
                     "multiplicity": structure.multiplicity,
@@ -2020,6 +2060,7 @@ class NativeSCCBridge(SCCBridge):
                 metadata.update(
                     {
                         "base_energy": baseline.energy,
+                        **self._baseline_provenance(baseline),
                         "correction_energy": corrected.energy - baseline.energy,
                         "charge": structure.charge,
                         "multiplicity": structure.multiplicity,
@@ -2178,13 +2219,29 @@ class NativeSCCBridge(SCCBridge):
             metadata=[dict(item.metadata) for item in results],
         )
 
+    @staticmethod
+    def _baseline_provenance(baseline: BackendResult) -> dict[str, Any]:
+        """Keep the reference route and convergence beside paired energies."""
+
+        return {
+            f"baseline_{name}": baseline.metadata.get(name)
+            for name in (
+                "scc_backend", "context_backend", "native_precision",
+                "scc_iterations", "scc_converged", "scc_status", "scc_validation",
+            )
+        }
+
     def close(self) -> None:
-        """Destroy the native context; safe to call repeatedly."""
+        """Destroy the native contexts; safe to call repeatedly."""
 
         with self._lock:
             context, self._context = self._context, None
             if context:
                 self._library.xtbloom_context_destroy(context)
+            baseline_context = getattr(self, "_baseline_context", None)
+            self._baseline_context = None
+            if baseline_context:
+                self._library.xtbloom_context_destroy(baseline_context)
 
     def __del__(self) -> None:  # pragma: no cover - interpreter shutdown path
         try:
