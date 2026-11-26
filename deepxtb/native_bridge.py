@@ -30,6 +30,7 @@ from .backend import (
     _require_strict_scc_metadata,
     _validate_scc_result,
 )
+from .descriptor import NATIVE_SHELL_ACTIVE_AO_PROJECTION
 from .geometry import radial_feature_dim, radial_geometry_features
 from .model import DeepXTBDPA4Model
 from .native_abi import (
@@ -352,11 +353,15 @@ class NativeSCCBridge(SCCBridge):
                     "smooth_trace descriptor requires projection_mode="
                     "native-shell"
                 )
-            if model.descriptor_config.projection_id != "native-shell-v1":
+            if model.descriptor_config.projection_id not in {
+                "native-shell-v1",
+                NATIVE_SHELL_ACTIVE_AO_PROJECTION,
+            }:
                 raise ValueError(
                     "smooth_trace descriptor requires projection_id="
-                    "native-shell-v1"
+                    f"native-shell-v1 or {NATIVE_SHELL_ACTIVE_AO_PROJECTION}"
                 )
+            self._check_active_ao_devices(model, native_backend)
         if native_backend == "cuda-device" and geometry_builder is not None:
             raise ValueError(
                 "cuda-device currently uses the built-in radial geometry evaluator; "
@@ -420,6 +425,19 @@ class NativeSCCBridge(SCCBridge):
                 self._context, self._callback, None
             )
             self._check_status(status, "installing DeepXTB callback")
+
+    @staticmethod
+    def _check_active_ao_devices(
+        model: DeepXTBDPA4Model, native_backend: str
+    ) -> None:
+        if model.descriptor_config.uses_active_ao_counts and (
+            native_backend != "cpu"
+            or any(parameter.device.type != "cpu" for parameter in model.parameters())
+        ):
+            raise ValueError(
+                f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU native SCC "
+                "and CPU model parameters"
+            )
 
     @staticmethod
     def _load_library(
@@ -809,6 +827,8 @@ class NativeSCCBridge(SCCBridge):
             overlap_shell_arrays: list[np.ndarray] = []
             projection_gradient_arrays: list[np.ndarray | None] = []
             projection_mode_name = "shell-aware-overlap"
+            descriptor_config = self.model.descriptor_config
+            active_ao_counts: tuple[int, ...] | None = None
             if use_deeptab:
                 if self.model.electronic_dim != 216:
                     self._callback_error = ValueError(
@@ -891,10 +911,8 @@ class NativeSCCBridge(SCCBridge):
                         "native-shell projection width must be positive"
                     )
                     return _STATUS_INVALID_ARGUMENT
-                if self.model.descriptor_config.mode == "smooth_trace":
-                    expected_width = self.model.descriptor_config.expected_width(
-                        (width,)
-                    )
+                if descriptor_config.mode == "smooth_trace":
+                    expected_width = descriptor_config.expected_width((width,))
                     if self.model.electronic_dim != expected_width:
                         self._callback_error = ValueError(
                             "model.electronic_dim must equal "
@@ -931,20 +949,38 @@ class NativeSCCBridge(SCCBridge):
                         return _STATUS_INVALID_ARGUMENT
                     for ao in range(ao_begin, ao_end):
                         if int(local_mapping[ao]) != atom:
+                            self._callback_error = ValueError(
+                                f"native AO {ao} mapping disagrees with shell {shell}"
+                            )
                             return _STATUS_INVALID_ARGUMENT
                         slot = int(counters[atom])
                         if slot >= width:
+                            self._callback_error = ValueError(
+                                f"native-shell projection width {width} is too small "
+                                f"for the active AOs of atom {atom}"
+                            )
                             return _STATUS_INVALID_ARGUMENT
                         projection[:, atom, slot] = overlap_array[:, ao]
                         projection_assignments.append((ao, atom, slot))
                         counters[atom] += 1
-                if (counters == 0).any() or (counters > width).any():
+                if (counters == 0).any():
+                    self._callback_error = ValueError(
+                        "native-shell metadata must provide at least one AO per atom"
+                    )
                     return _STATUS_INVALID_ARGUMENT
                 if (
-                    self.model.descriptor_config.mode == "smooth_trace"
+                    descriptor_config.mode == "smooth_trace"
+                    and not descriptor_config.uses_active_ao_counts
                     and (counters != width).any()
                 ):
+                    self._callback_error = ValueError(
+                        "pdm-smooth-trace-v1 requires every atom to fill the "
+                        f"projection width; use {NATIVE_SHELL_ACTIVE_AO_PROJECTION} "
+                        "for mixed AO counts or padding"
+                    )
                     return _STATUS_INVALID_ARGUMENT
+                if descriptor_config.uses_active_ao_counts:
+                    active_ao_counts = tuple(int(count) for count in counters)
                 overlap_shell_arrays = [projection]
                 projection_gradient_arrays = [None]
 
@@ -1030,6 +1066,7 @@ class NativeSCCBridge(SCCBridge):
                 density_charge,
                 overlap_tensors,
                 density_spin,
+                active_ao_counts=active_ao_counts,
                 create_graph=(
                     phase == _PHASE_FORCE
                     or (phase == _PHASE_ENERGY and self._retain_energy_graph)
@@ -1215,6 +1252,8 @@ class NativeSCCBridge(SCCBridge):
 
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
+        if callback_enabled:
+            self._check_active_ao_devices(self.model, self.native_backend)
 
         numbers = np.ascontiguousarray(structure.atomic_numbers, dtype=np.int32)
         positions = np.ascontiguousarray(structure.positions, dtype=np.float64)
