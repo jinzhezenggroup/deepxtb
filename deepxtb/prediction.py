@@ -236,10 +236,16 @@ def predict_frames(
                 calibration["offsets_hartree"].get(str(int(z)), 0.0)
                 for z in frame.atomic_numbers
             )
-            routes["calibrated"] = dict(routes["raw"])
-            routes["calibrated"]["energy"] += offset
-            routes["calibrated"]["offset_energy"] = offset
-            routes["calibrated"]["calibration_fitted"] = calibration["fitted"]
+            value = routes["raw"]["energy"] + offset
+            if math.isfinite(value):
+                routes["calibrated"] = dict(routes["raw"])
+                routes["calibrated"]["energy"] = value
+                routes["calibrated"]["offset_energy"] = offset
+                routes["calibrated"]["calibration_fitted"] = calibration["fitted"]
+            else:
+                routes["calibrated"] = _failure(
+                    ValueError("initial calibration produced nonfinite energy")
+                )
         else:
             routes["calibrated"] = dict(routes["raw"])
         try:
@@ -458,6 +464,10 @@ def evaluate_predictions(
                 raise ValueError("invalid initial calibration offset table")
         if not initial["fitted"] and offsets:
             raise ValueError("unfitted calibration must have an empty offset table")
+        if initial["fitted"] and not {
+            str(int(z)) for z in frame.atomic_numbers
+        } <= set(offsets):
+            raise ValueError("initial calibration is missing a requested element")
         if routes["calibrated"]["status"] == "success":
             if routes["raw"]["status"] != "success":
                 raise ValueError("calibrated baseline cannot succeed without raw baseline")

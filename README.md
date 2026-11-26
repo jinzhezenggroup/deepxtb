@@ -474,7 +474,7 @@ After the energy trainer has written `outputs/energy-run/best` and its separate
 
 ```bash
 uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
-uv run --locked python -m deepxtb.train_cli examples/cpu_energy.json \
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
   --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/energy-run
 uv run --locked python -m deepxtb.predict_cli \
   --bundle outputs/energy-run/best --manifest outputs/spice-des-v1/manifest.json \
