@@ -23,24 +23,42 @@ from deepxtb.prediction import (
     select_frames,
     write_predictions,
 )
-from deepxtb.reference_data import ReferenceDataset, ReferenceFrame, save_reference_dataset
+from deepxtb.reference_data import (
+    ReferenceDataset,
+    ReferenceFrame,
+    save_reference_dataset,
+)
 
 
 def _frame(name, *, group=None, energy=-1.0, distance=1.4):
     return ReferenceFrame.from_arrays(
-        frame_id=name, group_id=name if group is None else group,
-        atomic_numbers=[1, 1], positions=[[0, 0, 0], [distance, 0, 0]],
-        charge=0, multiplicity=1, position_unit="bohr", energy=energy,
-        energy_unit="hartree", electronic_temperature=0.0,
-        method="reference", source="fixture", source_version="1",
+        frame_id=name,
+        group_id=name if group is None else group,
+        atomic_numbers=[1, 1],
+        positions=[[0, 0, 0], [distance, 0, 0]],
+        charge=0,
+        multiplicity=1,
+        position_unit="bohr",
+        energy=energy,
+        energy_unit="hartree",
+        electronic_temperature=0.0,
+        method="reference",
+        source="fixture",
+        source_version="1",
     )
 
 
 def _metadata():
-    return {"scc_validation": "strict", "scc_valid": True, "scc_status": 0,
-            "scc_converged": True, "scc_iterations": 4,
-            "energy_kind": "internal_energy", "energy_unit": "hartree",
-            "electronic_temperature": 0.0}
+    return {
+        "scc_validation": "strict",
+        "scc_valid": True,
+        "scc_status": 0,
+        "scc_converged": True,
+        "scc_iterations": 4,
+        "energy_kind": "internal_energy",
+        "energy_unit": "hartree",
+        "electronic_temperature": 0.0,
+    }
 
 
 class FakeBridge:
@@ -78,8 +96,13 @@ def _bundle():
 
 def _records(frames, bridge=None):
     return predict_frames(
-        _bundle(), frames, bridge=FakeBridge() if bridge is None else bridge,
-        provenance={"expected_frame_ids": [f.frame_id for f in frames], "model_sha256": "model"},
+        _bundle(),
+        frames,
+        bridge=FakeBridge() if bridge is None else bridge,
+        provenance={
+            "expected_frame_ids": [f.frame_id for f in frames],
+            "model_sha256": "model",
+        },
         calibration={"fitted": True, "offsets_hartree": {"1": -0.025}},
     )
 
@@ -92,8 +115,12 @@ def test_prediction_offsets_are_initial_table_and_unlabeled_stays_unlabeled(tmp_
     assert "reference_energy" not in records[1]
     report = evaluate_predictions(frames, records)
     assert report["labeled_count"] == 1
-    assert report["routes"]["raw"]["conditional_metrics"]["total_energy_mae"] == pytest.approx(0.2)
-    assert report["routes"]["calibrated"]["conditional_metrics"]["per_atom_energy_mae"] == pytest.approx(0.075)
+    assert report["routes"]["raw"]["conditional_metrics"][
+        "total_energy_mae"
+    ] == pytest.approx(0.2)
+    assert report["routes"]["calibrated"]["conditional_metrics"][
+        "per_atom_energy_mae"
+    ] == pytest.approx(0.075)
     assert report["routes"]["learned"]["conditional_metrics"]["count"] == 1
     path = tmp_path / "predictions.jsonl"
     write_predictions(records, path)
@@ -107,7 +134,9 @@ def test_partial_coverage_and_different_failures_are_explicit():
     records = _records(frames)
     records.pop()
     records[0]["predictions"]["learned"] = {
-        "status": "failed", "energy": None, "failure_reason": "SCC failed",
+        "status": "failed",
+        "energy": None,
+        "failure_reason": "SCC failed",
         "scc_iterations": 1,
     }
     report = evaluate_predictions(frames, records)
@@ -119,15 +148,30 @@ def test_partial_coverage_and_different_failures_are_explicit():
     assert report["routes"]["raw"]["conditional_metrics"]["count"] == 2
     assert report["routes"]["raw"]["common_success_metrics"]["count"] == 1
     empty = evaluate_predictions(frames, [])
-    assert empty["routes"]["learned"]["conditional_metrics"]["total_energy_rmse"] is None
+    assert (
+        empty["routes"]["learned"]["conditional_metrics"]["total_energy_rmse"] is None
+    )
     assert empty["routes"]["learned"]["coverage"] == 0
 
 
-@pytest.mark.parametrize("mutation", [
-    "duplicate", "unknown", "natom", "unit", "nan", "scc", "provenance",
-    "diagnostic_metadata", "invalid_metadata", "temperature", "energy_kind",
-    "calibration", "strict_flag",
-])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "duplicate",
+        "unknown",
+        "natom",
+        "unit",
+        "nan",
+        "scc",
+        "provenance",
+        "diagnostic_metadata",
+        "invalid_metadata",
+        "temperature",
+        "energy_kind",
+        "calibration",
+        "strict_flag",
+    ],
+)
 def test_corrupt_predictions_fail_closed(mutation):
     frames = [_frame("one"), _frame("two")]
     records = _records(frames)
@@ -144,15 +188,21 @@ def test_corrupt_predictions_fail_closed(mutation):
     elif mutation == "scc":
         records[0]["predictions"]["learned"]["scc_converged"] = False
     elif mutation == "diagnostic_metadata":
-        records[0]["predictions"]["learned"]["metadata"]["scc_validation"] = "diagnostic-only"
+        records[0]["predictions"]["learned"]["metadata"]["scc_validation"] = (
+            "diagnostic-only"
+        )
     elif mutation == "invalid_metadata":
         records[0]["predictions"]["learned"]["metadata"]["scc_valid"] = False
     elif mutation == "strict_flag":
         records[0]["predictions"]["learned"]["scc_validation"] = "diagnostic-only"
     elif mutation == "temperature":
-        records[0]["predictions"]["learned"]["metadata"]["electronic_temperature"] = 300.0
+        records[0]["predictions"]["learned"]["metadata"]["electronic_temperature"] = (
+            300.0
+        )
     elif mutation == "energy_kind":
-        records[0]["predictions"]["learned"]["metadata"]["energy_kind"] = "helmholtz_free_energy"
+        records[0]["predictions"]["learned"]["metadata"]["energy_kind"] = (
+            "helmholtz_free_energy"
+        )
     elif mutation == "calibration":
         records[0]["predictions"]["calibrated"]["energy"] += 0.1
     else:
@@ -163,7 +213,11 @@ def test_corrupt_predictions_fail_closed(mutation):
 
 @pytest.mark.parametrize("failure", ["raw", "learned", "diagnostic"])
 def test_failed_or_diagnostic_scc_retains_every_id(failure):
-    bridge = FakeBridge(fail_raw=failure == "raw", fail_learned=failure == "learned", diagnostic=failure == "diagnostic")
+    bridge = FakeBridge(
+        fail_raw=failure == "raw",
+        fail_learned=failure == "learned",
+        diagnostic=failure == "diagnostic",
+    )
     frames = [_frame("one"), _frame("two")]
     records = _records(frames, bridge)
     route = "raw" if failure == "raw" else "learned"
@@ -193,24 +247,51 @@ def test_initial_calibration_verifies_training_provenance(tmp_path):
     frames = [_frame("train"), _frame("val"), _frame("test")]
     dataset = ReferenceDataset(tuple(frames))
     splits = {"train": ["train"], "validation": ["val"], "test": ["test"]}
-    config = SimpleNamespace(scc_settings={"electronic_temperature": 0.0}, library_identity={"version": "pinned"})
+    config = SimpleNamespace(
+        scc_settings={"electronic_temperature": 0.0},
+        library_identity={"version": "pinned"},
+    )
     identity = {"dataset_sha256": "dataset", "manifest_sha256": "manifest"}
     calibration = {
-        "fitted": True, "offsets_hartree": {"1": -0.1},
-        "training_frame_ids": ["train"], **identity,
+        "fitted": True,
+        "offsets_hartree": {"1": -0.1},
+        "training_frame_ids": ["train"],
+        **identity,
         "split_sha256": canonical_hash(splits),
-        "scc_settings": config.scc_settings, "library_identity": config.library_identity,
+        "scc_settings": config.scc_settings,
+        "library_identity": config.library_identity,
     }
     path = tmp_path / "calibration.json"
     path.write_text(json.dumps(calibration))
-    loaded = load_calibration(path, dataset=dataset, frames=[frames[2]], config=config, identity=identity, splits=splits)
+    loaded = load_calibration(
+        path,
+        dataset=dataset,
+        frames=[frames[2]],
+        config=config,
+        identity=identity,
+        splits=splits,
+    )
     assert loaded["offsets_hartree"] == {"1": -0.1}
     with pytest.raises(ValueError, match="overlap"):
-        load_calibration(path, dataset=dataset, frames=[frames[0]], config=config, identity=identity, splits=splits)
+        load_calibration(
+            path,
+            dataset=dataset,
+            frames=[frames[0]],
+            config=config,
+            identity=identity,
+            splits=splits,
+        )
     calibration["training_frame_ids"] = ["test"]
     path.write_text(json.dumps(calibration))
     with pytest.raises(ValueError):
-        load_calibration(path, dataset=dataset, frames=[frames[2]], config=config, identity=identity, splits=splits)
+        load_calibration(
+            path,
+            dataset=dataset,
+            frames=[frames[2]],
+            config=config,
+            identity=identity,
+            splits=splits,
+        )
 
 
 def test_dataset_identity_covers_npz_bytes(tmp_path):
@@ -230,9 +311,17 @@ def test_prediction_closes_bridge_and_cli_offline_recomputes(tmp_path, monkeypat
     frames = [_frame("one"), _frame("two", energy=None)]
     manifest = save_reference_dataset(frames, tmp_path / "dataset")
     fake = _bundle()
-    fake.config = SimpleNamespace(scc_settings={"electronic_temperature": 0.0}, supported_atomic_numbers=(1,), library_identity={"version": "fake"}, descriptor_id="fake", projection_id="fake")
+    fake.config = SimpleNamespace(
+        scc_settings={"electronic_temperature": 0.0},
+        supported_atomic_numbers=(1,),
+        library_identity={"version": "fake"},
+        descriptor_id="fake",
+        projection_id="fake",
+    )
     fake.validate_structure = lambda value: None
-    monkeypatch.setattr(module, "load_radial_inference_bundle", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(
+        module, "load_radial_inference_bundle", lambda *args, **kwargs: fake
+    )
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     (bundle / "metadata.json").write_text("{}")
@@ -241,12 +330,37 @@ def test_prediction_closes_bridge_and_cli_offline_recomputes(tmp_path, monkeypat
     library.write_bytes(b"fake; not loaded")
     bridge = FakeBridge()
     predictions = tmp_path / "predictions.jsonl"
-    records = run_prediction(bundle_path=bundle, manifest=manifest, library_path=library, output=predictions, bridge_factory=lambda **kwargs: bridge)
+    records = run_prediction(
+        bundle_path=bundle,
+        manifest=manifest,
+        library_path=library,
+        output=predictions,
+        bridge_factory=lambda **kwargs: bridge,
+    )
     assert bridge.closed
     assert records[0]["calibration"]["fitted"] is False
-    assert records[0]["predictions"]["calibrated"]["energy"] == records[0]["predictions"]["raw"]["energy"]
+    assert (
+        records[0]["predictions"]["calibrated"]["energy"]
+        == records[0]["predictions"]["raw"]["energy"]
+    )
     report = tmp_path / "report.json"
-    result = subprocess.run([sys.executable, "-m", "deepxtb.eval_cli", "--manifest", str(manifest), "--predictions", str(predictions), "--partition", "all", "--output", str(report)], capture_output=True, text=True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deepxtb.eval_cli",
+            "--manifest",
+            str(manifest),
+            "--predictions",
+            str(predictions),
+            "--partition",
+            "all",
+            "--output",
+            str(report),
+        ],
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr
     actual = json.loads(report.read_text())
     assert actual["routes"]["learned"]["conditional_metrics"]["count"] == 1
@@ -261,28 +375,79 @@ def test_native_fresh_process_predictions_match_direct(tmp_path, native_cpu_libr
 
     report = inspect_native_library(native_cpu_library, kind="cpu")
     assert report.usable
-    descriptor = PDMDescriptorConfig(mode="smooth_trace", projection_id="native-shell-active-ao-v2", scale=4.0)
+    descriptor = PDMDescriptorConfig(
+        mode="smooth_trace", projection_id="native-shell-active-ao-v2", scale=4.0
+    )
     config = RadialInferenceConfig(
-        n_radial=2, cutoff=5.5, descriptor_id=descriptor.descriptor_id,
-        descriptor_parameters={"scale": 4.0, "charge_orders": [1, 2, 3, 4], "spin_orders": [1, 2, 3, 4]},
-        projection_id=descriptor.projection_id, projection_parameters={"shell_sizes": [1]},
-        coordinate_unit="bohr", energy_unit="hartree", supported_atomic_numbers=(1,), supported_states=((0, 1),),
-        scc_settings={"method": "GFN2-xTB", "electronic_temperature": 0.0, "max_scc_iterations": 500, "charge_tolerance": 1e-10, "energy_tolerance": 1e-12},
-        library_identity={"name": "xTBloom", "version": "pinned", "library_sha256": report.library_sha256},
+        n_radial=2,
+        cutoff=5.5,
+        descriptor_id=descriptor.descriptor_id,
+        descriptor_parameters={
+            "scale": 4.0,
+            "charge_orders": [1, 2, 3, 4],
+            "spin_orders": [1, 2, 3, 4],
+        },
+        projection_id=descriptor.projection_id,
+        projection_parameters={"shell_sizes": [1]},
+        coordinate_unit="bohr",
+        energy_unit="hartree",
+        supported_atomic_numbers=(1,),
+        supported_states=((0, 1),),
+        scc_settings={
+            "method": "GFN2-xTB",
+            "electronic_temperature": 0.0,
+            "max_scc_iterations": 500,
+            "charge_tolerance": 1e-10,
+            "energy_tolerance": 1e-12,
+        },
+        library_identity={
+            "name": "xTBloom",
+            "version": "pinned",
+            "library_sha256": report.library_sha256,
+        },
     )
     torch.manual_seed(75)
-    model = DeepXTBDPA4Model(5, 8, hidden_dim=4, output_scale=0.01, descriptor_config=descriptor).double()
+    model = DeepXTBDPA4Model(
+        5, 8, hidden_dim=4, output_scale=0.01, descriptor_config=descriptor
+    ).double()
     bundle = tmp_path / "bundle"
     save_radial_inference_bundle(model, bundle, config=config)
     manifest = save_reference_dataset([_frame("native")], tmp_path / "dataset")
     direct_path = tmp_path / "direct.jsonl"
-    direct = run_prediction(bundle_path=bundle, manifest=manifest, library_path=native_cpu_library, output=direct_path)
+    direct = run_prediction(
+        bundle_path=bundle,
+        manifest=manifest,
+        library_path=native_cpu_library,
+        output=direct_path,
+    )
     fresh_path = tmp_path / "fresh.jsonl"
-    result = subprocess.run([sys.executable, "-m", "deepxtb.predict_cli", "--bundle", str(bundle), "--manifest", str(manifest), "--library", str(native_cpu_library), "--output", str(fresh_path)], capture_output=True, text=True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deepxtb.predict_cli",
+            "--bundle",
+            str(bundle),
+            "--manifest",
+            str(manifest),
+            "--library",
+            str(native_cpu_library),
+            "--output",
+            str(fresh_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr + result.stdout
     fresh = read_predictions(fresh_path)
     assert fresh == direct
     for route in ("raw", "learned"):
         assert fresh[0]["predictions"][route]["scc_converged"]
         assert fresh[0]["predictions"][route]["scc_iterations"] > 0
-    assert abs(fresh[0]["predictions"]["learned"]["energy"] - fresh[0]["predictions"]["raw"]["energy"]) > 1e-10
+    assert (
+        abs(
+            fresh[0]["predictions"]["learned"]["energy"]
+            - fresh[0]["predictions"]["raw"]["energy"]
+        )
+        > 1e-10
+    )
