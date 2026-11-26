@@ -62,6 +62,13 @@ D_c=D_\alpha+D_\beta, \qquad D_s=D_\alpha-D_\beta.
 
 电荷分支使用投影密度本征值；自旋分支使用自旋密度的不变量（例如 `eig(P_s @ P_s)`），从而保证交换 alpha/beta 标签不改变能量。
 
+CPU 的平滑参考 `pdm-smooth-trace-v2` 用 `native-shell-active-ao-v2`
+投影。对原子 A，按 native shell 顺序取该原子的 m_A 个 AO overlap 列
+构成 S_A，并计算 P_A = S_A^T D S_A。电荷取 Tr((P_c/s)^k)/m_A，
+自旋取 Tr((P_s/s)^(2k))/m_A。补零只改变存储宽度，补位列及其坐标导数
+不参与计算；能量、AO 势和显式投影力共用这一约定。V1 保留原有的统一
+投影宽度归一化。安全推理 bundle 对 V2 的重建由 #71 负责。
+
 ## NN 架构
 
 模型由三个逻辑分支组成：

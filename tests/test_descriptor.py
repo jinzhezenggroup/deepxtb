@@ -105,6 +105,85 @@ def test_smooth_trace_supports_second_order_autograd() -> None:
     )
 
 
+def test_mixed_ao_trace_matches_unpadded_spectral_oracle() -> None:
+    density, spin, overlap = _descriptor_inputs()
+    counts = (1, 2)
+    config = PDMDescriptorConfig(
+        mode="smooth_trace",
+        projection_id="native-shell-active-ao-v2",
+        scale=2.0,
+        charge_orders=(1, 2, 3),
+        spin_orders=(1, 2),
+    )
+    wanted = []
+    for atom, count in enumerate(counts):
+        block = overlap[:, atom, :count].numpy()
+        charge_eigenvalues = np.linalg.eigvalsh(block.T @ density[0].numpy() @ block)
+        spin_eigenvalues = np.linalg.eigvalsh(block.T @ spin[0].numpy() @ block)
+        wanted.append([
+            *(np.mean((charge_eigenvalues / 2.0) ** k) for k in (1, 2, 3)),
+            *(np.mean((spin_eigenvalues / 2.0) ** k) for k in (2, 4)),
+        ])
+
+    original = make_charge_spin_descriptor(
+        density, [overlap], spin, config=config, active_ao_counts=counts
+    )
+    torch.testing.assert_close(original.fused[0], torch.from_numpy(np.array(wanted)))
+    assert original.metadata["active_ao_counts"] == [1, 2]
+    assert original.metadata["descriptor_id"] == "pdm-smooth-trace-v2"
+
+    # Nonzero junk in the inactive columns must not contribute, even through
+    # a derivative. The one-atom projection also removes all storage padding.
+    wider = torch.nn.functional.pad(overlap, (0, 2), value=10.0).requires_grad_()
+    padded = make_charge_spin_descriptor(
+        density, [wider], -spin, config=config, active_ao_counts=counts
+    )
+    alone = make_charge_spin_descriptor(
+        density, [overlap[:, :1, :1]], spin, config=config, active_ao_counts=(1,)
+    )
+    torch.testing.assert_close(padded.fused, original.fused)
+    torch.testing.assert_close(alone.fused[:, 0], original.fused[:, 0])
+    (gradient,) = torch.autograd.grad(padded.fused.sum(), wider)
+    assert torch.count_nonzero(gradient[:, 0, 1:]) == 0
+    assert torch.count_nonzero(gradient[:, 1, 2:]) == 0
+    assert torch.count_nonzero(gradient[:, :, 0]) > 0
+
+
+def test_mixed_ao_trace_checks_metadata_and_mixed_derivatives() -> None:
+    density, spin, overlap = _descriptor_inputs()
+    config = PDMDescriptorConfig(
+        mode="smooth_trace",
+        projection_id="native-shell-active-ao-v2",
+        charge_orders=(1, 2),
+        spin_orders=(1, 2),
+    )
+    assert PDMDescriptorConfig.from_dict(config.to_dict()) == config
+    mismatched = {**config.to_dict(), "descriptor_id": "pdm-smooth-trace-v1"}
+    with pytest.raises(ValueError, match="pdm-smooth-trace-v2"):
+        PDMDescriptorConfig.from_dict(mismatched)
+    for invalid in (None, (1,), (0, 2), (1, 3), (True, 2), (1.0, 2)):
+        with pytest.raises(ValueError, match="active_ao_counts"):
+            make_charge_spin_descriptor(
+                density, [overlap], config=config, active_ao_counts=invalid
+            )
+    with pytest.raises(ValueError, match="does not accept active_ao_counts"):
+        make_charge_spin_descriptor(
+            density, [overlap], config=PDMDescriptorConfig(mode="smooth_trace"),
+            active_ao_counts=(1, 2),
+        )
+
+    def function(
+        charge: torch.Tensor, spin_density: torch.Tensor, projection: torch.Tensor
+    ) -> torch.Tensor:
+        return make_charge_spin_descriptor(
+            charge, [projection], spin_density, config=config, active_ao_counts=(1, 2)
+        ).fused.sum()
+
+    variables = tuple(t.requires_grad_() for t in (density, spin, overlap))
+    assert torch.autograd.gradcheck(function, variables)
+    assert torch.autograd.gradgradcheck(function, variables)
+
+
 def test_model_uses_smooth_trace_config_and_records_checkpoint() -> None:
     density, spin, overlap = _descriptor_inputs()
     config = PDMDescriptorConfig(
@@ -147,6 +226,17 @@ def test_smooth_trace_bridge_boundaries_fail_closed() -> None:
         NativeSCCBridge(model, native_backend="cuda-device")
     with pytest.raises(ValueError, match="projection_mode"):
         NativeSCCBridge(model, projection_mode="auto")
+    model.descriptor_config = PDMDescriptorConfig(
+        mode="smooth_trace", projection_id="native-shell-active-ao-v2"
+    )
+    with pytest.raises(ValueError, match="cuda-device"):
+        NativeSCCBridge(
+            model, projection_mode="native-shell", native_backend="cuda-device"
+        )
+    with pytest.raises(ValueError, match="requires CPU native SCC"):
+        NativeSCCBridge(
+            model, projection_mode="native-shell", native_backend="cuda-host-staged"
+        )
 
 
 def test_descriptor_id_is_canonical_for_each_builtin_mode() -> None:
