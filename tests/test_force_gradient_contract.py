@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from deepxtb import (
+    BackendResult,
     DeepXTBDPA4Model,
     NativeSCCBridge,
     PDMDescriptorConfig,
@@ -50,6 +52,52 @@ def test_fixed_density_force_training_request_fails_before_library_load():
             model, library_path="missing.so", force_mode="native",
             force_parameter_gradient_mode="fixed_density",
         )
+
+
+def test_native_forward_rejects_missing_central_force_callback(monkeypatch):
+    model, structure = _fixture("water")
+    bridge = NativeSCCBridge.__new__(NativeSCCBridge)
+    bridge.model = model
+    bridge.cpu_threads = 1
+    bridge.max_scc_iterations = 500
+    bridge.charge_tolerance = 1e-10
+    bridge.energy_tolerance = 1e-12
+    bridge.electronic_temperature = 0.
+    bridge.native_backend = "cpu"
+    bridge.force_mode = "native"
+    bridge._lock = threading.RLock()
+    bridge._retain_energy_graph = False
+    bridge._last_correction_force_tensor = None
+    bridge._last_density_state_tensor = None
+    calls = []
+
+    def energy_without_force_callback(context, current, **kwargs):
+        calls.append(kwargs)
+        bridge._last_correction_energy_tensor = model.element_constants.sum()
+        return BackendResult(
+            energy=0., forces=np.zeros_like(current.positions),
+            charges=np.zeros(len(current.atomic_numbers)),
+            metadata={"scc_valid": True, "scc_validation": "strict"},
+        )
+
+    monkeypatch.setattr(
+        bridge, "_compute_native_checked", energy_without_force_callback,
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    before = copy.deepcopy(model.state_dict())
+    step_calls = []
+    monkeypatch.setattr(optimizer, "step", lambda: step_calls.append(True))
+    with pytest.raises(RuntimeError, match="without an analytic force callback"):
+        scc_train_step(
+            model, bridge, structure, 0., optimizer,
+            target_forces=np.zeros_like(structure.positions),
+            energy_weight=0., force_weight=1.,
+        )
+    assert calls == [{"callback_enabled": True, "request_forces": True}]
+    assert not step_calls
+    assert not optimizer.state
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, before[name], rtol=0, atol=0)
 
 
 def _fixture(molecule):

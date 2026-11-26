@@ -1946,6 +1946,14 @@ class NativeSCCBridge(SCCBridge):
                 corrected, energy = corrected_energy(
                     structure, request_native_forces=use_analytic_forces
                 )
+                if (
+                    use_analytic_forces
+                    and self._last_correction_force_tensor is None
+                ):
+                    raise RuntimeError(
+                        "xTBloom completed without an analytic force callback; "
+                        "cannot return a complete native forward force"
+                    )
                 converged_state = self._last_density_state_tensor
                 baseline = self._compute_native_checked(
                     "baseline SCC solve",
