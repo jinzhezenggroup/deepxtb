@@ -349,8 +349,10 @@ not establish analytic force training, full DPA4, or CUDA capability.
 
 The version 2 safe radial inference bundle preserves this smooth configuration
 and rejects mismatched projection identities, scales or power orders even when
-feature widths agree. External geometry callables, CUDA deployment and force
-training are outside its supported reconstruction contract.
+feature widths agree. External geometry callables and CUDA deployment are
+outside its supported reconstruction contract. Force supervision supplies its
+derivative settings explicitly through the training config; the saved bundle
+does not serialize an optimizer or imply analytic force-loss derivatives.
 
 ## Saved-model prediction and offline energy evaluation
 
@@ -403,7 +405,8 @@ SPICE held-out split is a pipeline check; negative outcomes are retained.
 
 ## Configuration-driven CPU energy training
 
-The experimental radial/smooth reference has an energy-only training command.
+The experimental radial/smooth reference has one training command with an
+energy-only default and explicit optional force supervision.
 It consumes DATA01 total labels in Hartree and structures in bohr, restricted to
 zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB. The declared element
 and charge/multiplicity domain is checked before a solve.
@@ -434,7 +437,7 @@ later. With calibration disabled the file records an explicit empty table.
 A new run directory contains resolved configuration, dataset/split/config and
 library identities, fixed `splits.json`, per-epoch training and validation
 metrics, frame coverage and SCC iterations, wall times, and the initial
-calibration. `best` selects validation energy RMSE and `last` preserves the final
+calibration. `best` selects the weighted validation MSE and `last` preserves the final
 model; both are safe radial inference bundles. Model parameter changes are
 reported separately for the electronic, geometry and fitting branches. The
 current differentiable CPU API performs two native solves per evaluated
@@ -453,9 +456,52 @@ records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
 only after all epochs complete, so a later failed epoch cannot leave a previous
 checkpoint looking like a successful run. Validation retains the local
 autograd needed to construct the NN potential and performs no optimizer step.
-This command does not provide force supervision, CUDA/DPA4 training, exact
+This command does not provide CUDA/DPA4 training, exact
 optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
 its declared tiny domain.
+
+Optional force supervision uses the same command, split checks, calibration,
+checked updates and safe best/last bundles:
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --first-per-group \
+  --output outputs/spice-force-v1
+uv run --locked python -m deepxtb.train_cli examples/spice_force_cpu.json \
+  --library /path/to/cpu/libxtbloom.so --output outputs/force-run
+```
+
+The tiny example selects the first frozen record of all eight molecule groups,
+preserves their original partitions (4 train / 2 validation / 2 test), and runs
+one epoch. Selection uses source order, without reference-error filtering.
+The `deepxtb.scc_training` version 1 config requires an explicit `objective`:
+`energy_weight`, `force_weight`, `force_mode`,
+`force_parameter_gradient_mode="finite_difference_total_scc"`, and
+`finite_difference_step` in bohr. Legacy `deepxtb.energy_training` version 1
+configs retain energy weight 1 and force weight 0. A force-only objective uses
+energy weight 0 and positive force weight; both weights cannot be zero.
+
+Before any native solve or update, force-enabled runs require total-force
+labels for every training and validation frame. DATA01 normalizes them to
+Hartree/bohr. Energy loss is the batch mean squared total-energy error in
+Hartree²; force loss is the mean squared error over actual Cartesian atom
+components in (Hartree/bohr)². Padding never contributes. Numerical weights
+set the relative scale of these two unit-bearing losses. Best-model selection
+uses the same weighted validation MSE, so force-only training selects on forces.
+Energy and force validation MAE/RMSE are always reported separately; test labels
+remain unused. Initial elemental calibration is still training-only.
+
+`force_mode="finite_difference"` uses full corrected-SCC energy differences
+for both forward forces and parameter derivatives. `force_mode="native"`
+keeps the supported analytic forward force, while its parameter derivative
+still uses the same complete-SCC differences. A force-evaluated frame costs
+`2 + 6 * natom` SCC solves: one central corrected solve, one same-build baseline
+and six displaced corrected solves per atom. This applies during validation
+too. Resolved configs, run identities and per-frame records retain derivative
+modes, steps and actual solve counts; metrics report planned and actual total
+work. Zero force weight requests no forces or displacement stencils, even when
+labels are present. Any failed stencil stops the run without success bundles.
+This CPU FP64 radial/smooth route is a small-system numerical reference, not
+scalable analytic mixed-response training or a chemical accuracy claim.
 
 ## Controlled CPU feedback comparison (experimental)
 
