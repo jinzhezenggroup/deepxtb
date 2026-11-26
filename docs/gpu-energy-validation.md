@@ -67,8 +67,71 @@ general density, coordinate or higher derivatives.
 
 ## Runtime evidence
 
-Required numerical and native tests are pending the recorded acceptance run.
-Preliminary setup or software checks are not numerical derivative evidence.
+On 2026-11-26, clean detached published commit
+`c4f31fa781ce3fef68722ac9f71af242106a6bd9` passed the required gates on n4
+Slurm compute node `node4`. Environment preparation was job 2090, GPU smoke
+and hidden-device rejection were job 2091, and final validation/training was
+job 2092. Captured process exits were zero and the checkout remained clean.
+
+The environment used uv 0.12.13, Python 3.11.16, PyTorch 2.14.0+cu130,
+CUDA runtime 13.0, an RTX 5090 and driver 580.178.04. The committed lockfile
+SHA-256 was
+`28a43c477e56a98670ecda73760432d6a2ff04ad622813b313adf13ee36b275e`.
+The published xTBloom/OpenBLAS CPU reference library SHA-256 was
+`aa5bbd02f7ff00402cc2f85c85d2bb45da4e4081c400d98bf6c4b7544981ec73`;
+its source/build/header identities follow the linked CPU recipe.
+
+```bash
+ruff check deepxtb tests
+pytest tests -m 'portable or native_cpu or native_cpu_cuda' \
+  --require-native --native-library "$DEEPXTB_XTBLOOM_LIBRARY" -q -s \
+  -o junit_family=xunit1 --junitxml=runs/clean-gates.xml
+python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+python -m deepxtb.train_cli examples/spice_energy_gpu.json \
+  --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/gpu-energy-run
+```
+
+All commands used the prepared locked environment inside the compute
+allocation, with the environment variables declared above.
+
+| Evidence | Result |
+| --- | --- |
+| Ruff | PASS |
+| Final combined suite | PASS: 365 tests, no skips; 3 native CUDA SCC tests deselected |
+| Portable regressions | PASS: 315 tests |
+| CPU native / CPU-SCC-with-CUDA-NN surfaces | PASS: 38 / 12 tests, including 11 new GPU energy/math tests |
+| Required-GPU smoke | PASS: 4 tests |
+| Hidden CUDA devices with `--require-native` | PASS rejection control: 3 fixture failures, exit 1 as required |
+| Optional pre-commit / Slurm accounting | UNAVAILABLE: not installed / accounting disabled |
+
+All 48 native GPU energy derivative comparisons passed their declared gates.
+The maximum absolute directional error over both molecules, both SCC settings
+and all three branches at each step was:
+
+| Parameter step | Maximum absolute error |
+| --- | --- |
+| `3e-3` | `6.7995e-8` |
+| `1e-3` | `7.5547e-9` |
+| `3e-4` | `6.8172e-10` |
+| `1e-4` | `8.0731e-11` |
+
+The unchanged 32-frame GPU example completed two epochs, 112 native solves and
+8 checked CUDA optimizer updates in 15.63 seconds of command wall time.
+Parameters and active gradients remained on `cuda:0`; CPU SCC remained FP64.
+Both epochs retained 16/16 training and 8/8 validation coverage; the 8 test
+frames were not used for fitting or model selection. Electronic, fitting and
+geometry branch parameter-change norms were `0.0101667`, `0.0096260` and
+`0.0110877`. Epoch 2 was selected with validation energy RMSE
+`0.0209693 Hartree`. This is training-path evidence, not a comparison with
+held-out baselines or a performance/accuracy claim.
+
+Earlier WIP job 2088 failed 15 software regressions: the new device-check
+argument broke historical feedback-evaluation calls, and a GPU rejection test
+expected an unwrapped exception from the ragged wrapper. Both were corrected;
+job 2089 passed all 315 portable tests and the affected GPU failure gate before
+the clean final run. No numerical tolerance was relaxed. Raw logs, XML,
+individual numerical rows, run identities and selected artifacts are retained
+on n4 and in a second local evidence copy; private native binaries are excluded.
 
 ## Remaining scope
 
