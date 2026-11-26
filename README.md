@@ -612,3 +612,14 @@ autograd needed to construct the NN potential and performs no optimizer step.
 This command does not provide force supervision, CUDA/DPA4 training, exact
 optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
 its declared tiny domain.
+
+## Controlled CPU feedback comparison (experimental)
+
+[The feedback experiment guide](docs/feedback-experiment.md) reuses this trainer
+to independently fit geometry-only, frozen uncorrected-density and
+self-consistent comparators with three fixed seeds and training-only elemental
+calibration. Route-bound artifacts and saved predictions support separate-process
+reload and offline coverage-aware reports. The
+[recorded WIP smoke study](docs/feedback-study-20261126.md) found insufficient
+evidence for feedback benefit at its small fixed budget and numerical resolution;
+it is not a formal clean-commit research reproduction or a general accuracy claim.
