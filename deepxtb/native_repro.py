@@ -274,6 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pending_junit = output / "pytest.junit.xml"
     command = [
         *_pytest_command(library, args.selection),
+        "--rootdir", source["root"],
         "--junit-prefix", _JUNIT_PREFIX, "--junitxml", str(pending_junit),
     ]
     debugger_commands = output / "gdb-commands.txt" if debugger else None

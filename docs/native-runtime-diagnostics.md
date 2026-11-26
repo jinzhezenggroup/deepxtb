@@ -57,8 +57,9 @@ or errored tests. Both selections enforce the `native_cpu` marker; the ragged
 selection additionally requires its exact requested testcase to have passed,
 so deselecting it and adding unrelated passing tests cannot replace the gate.
 The command fixes a dedicated `deepxtb_native_repro` JUnit prefix to identify
-that testcase unambiguously; this report setting overrides a configured JUnit
-prefix without changing the test's scientific settings or the environment.
+that testcase unambiguously and fixes pytest's `--rootdir` to the Git checkout
+root. These report/selection settings override configured JUnit prefixes or
+root directories without changing scientific settings or the environment.
 Collection-only, setup-only, all-skipped runs and missing or
 malformed execution evidence are failures, including when options come from
 `PYTEST_ADDOPTS` or project configuration. The report retains the counts and

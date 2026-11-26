@@ -189,6 +189,7 @@ def test_gdb_signal_is_failure_even_if_debugger_returns_zero(
     ) in script
     assert command[command.index("--args") + 1:] == [
         *native_repro._pytest_command(diagnostic_checkout, "ragged"),
+        "--rootdir", str(Path.cwd()),
         "--junit-prefix", native_repro._JUNIT_PREFIX,
         "--junitxml", str(output / "pytest.junit.xml"),
     ]
@@ -440,3 +441,36 @@ def test_same_named_ragged_case_in_another_module_cannot_replace_target(
     assert attempt["returncode"] == 0
     assert attempt["pytest"]["counts"]["passed"] == 1
     assert "requested native test did not pass" in attempt["pytest"]["error"]
+
+
+def test_environment_rootdir_cannot_hide_the_requested_native_case(
+    real_pytest_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path("tests/test_backend.py").write_text(
+        "from pathlib import Path\nimport pytest\n"
+        "pytestmark = pytest.mark.native_cpu\n"
+        "def test_scc_batch_step_combines_ragged_member_graphs():\n"
+        "    Path('requested-sentinel').write_text('requested case executed')\n"
+    )
+    nested = Path("nested/tests")
+    nested.mkdir(parents=True)
+    (nested / "test_backend.py").write_text(
+        "import pytest\npytestmark = pytest.mark.native_cpu\n"
+        "def test_scc_batch_step_combines_ragged_member_graphs():\n"
+        "    assert True\n"
+    )
+    monkeypatch.setenv(
+        "PYTEST_ADDOPTS", "--rootdir=nested --import-mode=importlib "
+        "--deselect=::test_scc_batch_step_combines_ragged_member_graphs "
+        "nested/tests/test_backend.py",
+    )
+    output = tmp_path / "altered-rootdir"
+    assert native_repro.main(_args(real_pytest_checkout, output)) == 0
+    report = json.loads((output / "report.json").read_text())
+    command = report["command"]
+    assert command[command.index("--rootdir") + 1] == str(Path.cwd())
+    assert Path("requested-sentinel").read_text() == "requested case executed"
+    assert report["status"] == "PASS" and len(report["attempts"]) == 2
+    for attempt in report["attempts"]:
+        assert attempt["status"] == "PASS"
+        assert attempt["pytest"]["counts"]["passed"] == 2
