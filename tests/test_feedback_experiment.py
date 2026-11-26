@@ -384,20 +384,23 @@ def test_comparator_translates_facade_identity_and_preserves_conflict_guard(rout
             self.model = model
 
         def _compute_native(self):
-            raise AssertionError("fake native must not execute SCC")
+            return SimpleNamespace(metadata={"scc_iterations": 4})
 
         def capture_baseline_snapshot(self, structure):
+            self._compute_native()
             return SimpleNamespace(energy=-0.8)
 
         def self_consistent_torch(self, structure, **kwargs):
             assert kwargs["backend"].sc_bridge is self
             calls.append("self_consistent")
-            return "self-consistent-result"
+            return SimpleNamespace(route="self-consistent-result", metadata={})
 
         def frozen_baseline_torch(self, structure, **kwargs):
             assert kwargs["backend"].sc_bridge is self
             calls.append("frozen")
-            return "frozen-result"
+            return SimpleNamespace(route="frozen-result", metadata={
+                "baseline_scc_solves": 0, "total_scc_solves": 0,
+            })
 
     native = Native()
     bundle = SimpleNamespace(
@@ -410,14 +413,28 @@ def test_comparator_translates_facade_identity_and_preserves_conflict_guard(rout
         structure, correction_model=model, backend=XTBloomBackend(sc_bridge=bridge),
     )
     expected = "frozen-result" if route == "frozen" else "self-consistent-result"
-    assert result == expected
+    assert result.route == expected
     assert calls == [route]
+    if route == "frozen":
+        assert result.metadata["baseline_scc_solves"] == 1
+        assert result.metadata["total_scc_solves"] == 1
+        assert bridge.cost["native_scc_solves"] == 1
+        cached = bridge.self_consistent_torch(
+            structure, correction_model=model,
+            backend=XTBloomBackend(sc_bridge=bridge),
+        )
+        assert cached.metadata["baseline_scc_solves"] == 0
+        assert cached.metadata["total_scc_solves"] == 0
+        assert bridge.cost["native_scc_solves"] == 1
+        assert bridge.cost["snapshot_cache_hits"] == 1
+        assert calls == [route, route]
+    completed_calls = list(calls)
     with pytest.raises(ValueError, match="conflicting"):
         bridge.self_consistent_torch(
             structure, correction_model=model,
             backend=XTBloomBackend(sc_bridge=bridge, max_scc_iterations=1),
         )
-    assert calls == [route]
+    assert calls == completed_calls
 
 
 def test_comparator_loader_preserves_route_and_frozen_calibration(
