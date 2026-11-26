@@ -442,7 +442,12 @@ class RadialInferenceBundle:
     model: DeepXTBDPA4Model
     config: RadialInferenceConfig
 
-    def make_bridge(self, *, library_path: str | Path):
+    def make_bridge(
+        self, *, library_path: str | Path,
+        force_mode: str = "finite_difference",
+        force_parameter_gradient_mode: str = "finite_difference_total_scc",
+        finite_difference_step: float = 1.0e-4,
+    ):
         """Build the declared CPU SCC adapter using an explicitly selected library.
 
         A matching file hash and the native ABI preflight are required. Legacy
@@ -483,6 +488,9 @@ class RadialInferenceBundle:
             geometry_builder=self.geometry_features,
             projection_mode="native-shell",
             projection_width=self.config.projection_shell_sizes[0],
+            force_mode=force_mode,
+            force_parameter_gradient_mode=force_parameter_gradient_mode,
+            finite_difference_step=finite_difference_step,
             **settings,
         )
 
