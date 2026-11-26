@@ -599,6 +599,11 @@ baseline solve per training frame. The example plans 112 native solves, with
 no force stencils. Metrics distinguish these counts from frame evaluations and
 report a measured epoch-cost estimate.
 
+To repeat a run with the same data and frozen splits, pass its saved
+`resolved_config.json` to the same command with a new output directory. The
+resolved configuration accepts explicit inline split IDs and does not require
+the original input JSON or split-list file.
+
 A failed SCC, invalid energy/temperature, or checked update stops the command,
 records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
 only after all epochs complete, so a later failed epoch cannot leave a previous
