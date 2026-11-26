@@ -376,16 +376,39 @@ and charge/multiplicity states, resolved SCC settings, and a name/version
 library identity in `metadata.json`. Numeric model tensors are stored in
 `weights.npz` with `allow_pickle=False` loading.
 
-Use `RadialInferenceConfig` to record the resolved configuration and set
-`projection_id="native-shell-v1"` with
-`projection_parameters={"shell_sizes": [..]}`. The fused electronic width is
-exactly twice the sum of those shell sizes; save/load and density inference
-reject any mismatch. Load it with `load_radial_inference_bundle` and call
-`predict_from_features` or `correction_from_density`. The loader reconstructs
-only the built-in radial geometry and the declared native-shell PDM spectrum.
+Version 2 adds the smooth-trace reference. Set `descriptor_parameters` to the
+exact `scale`, `charge_orders` and `spin_orders` used by training, and pair
+`pdm-smooth-trace-v2` with `native-shell-active-ao-v2` for mixed AO counts.
+`projection_parameters={"shell_sizes": [4]}` declares the storage width;
+smooth electronic width is the number of charge plus spin orders per shell.
+Legacy spectrum width remains twice the sum of shell sizes. Version 1
+spectrum bundles remain readable, with their original explicit configuration.
+Load with `load_radial_inference_bundle` and use `correction_from_density`
+(supply `active_ao_counts` for V2), or `predict_from_features` (supply the
+matching `descriptor_id` for smooth precomputed features).
 It rejects unknown representations, malformed tensor names/shapes/dtypes,
 object arrays, unsupported charge/multiplicity states, non-finite runtime
 inputs, path-only library identities, and CUDA devices.
+
+For real zero-temperature CPU SCC, record `library_identity.library_sha256`
+from `inspect_native_library` alongside the library name/version and optional
+published source/header identity. `bundle.make_bridge(library_path=...)`
+requires the selected file hash to match and pass the C ABI preflight. It
+reconstructs the model, radial cutoff, projection width, CPU thread count,
+temperature units and SCC tolerances. A feature-only legacy bundle without
+that hash cannot establish a native deployment contract. For one structure:
+
+```python
+bundle = load_radial_inference_bundle("best")
+result = bundle.self_consistent(structure, library_path=library)
+print(result.energy.item(), result.metadata["scc_converged"])
+```
+
+This entry point computes energy only. Reuse a `make_bridge` result and close
+it explicitly for repeated calculations. The bundle's `validate_structure`
+checks the declared element/state domain before native dispatch. It preserves
+the stationary parameter-gradient surrogate's limitations; no general state
+or higher derivative follows from reloading an energy model.
 
 This bundle is a CPU FP32/FP64 inference format for the radial reference path.
 The `deeptab-108-v1` representation is not serialized by this format until its
@@ -479,7 +502,113 @@ The V2 bridge requires CPU SCC and CPU model tensors, and the CUDA device
 evaluator rejects either smooth descriptor. This experimental reference does
 not establish analytic force training, full DPA4, or CUDA capability.
 
-The safe radial inference bundle remains spectrum-only. Its exporter rejects
-smooth-trace models and mismatched projection identities before writing files,
-even when feature widths agree. Smooth configuration is retained by the separate
-training checkpoint; safe smooth-trace inference bundles remain unsupported.
+The version 2 safe radial inference bundle preserves this smooth configuration
+and rejects mismatched projection identities, scales or power orders even when
+feature widths agree. External geometry callables, CUDA deployment and force
+training are outside its supported reconstruction contract.
+
+## Saved-model prediction and offline energy evaluation
+
+The energy commands consume a safe radial CPU inference bundle and an explicit
+compatible native library. They support the declared bundle element/state domain
+at zero electronic temperature, nonperiodic GFN2, and the saved descriptor and
+projection convention. Native SCC callbacks still need local density autodiff
+during prediction; wrapping them in `torch.no_grad()` is unsupported.
+
+After the energy trainer has written `outputs/energy-run/best` and its separate
+`initial_calibration.json`, run the following in the locked environment. Each
+`python -m` invocation starts a separate process:
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
+  --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/energy-run
+uv run --locked python -m deepxtb.predict_cli \
+  --bundle outputs/energy-run/best --manifest outputs/spice-des-v1/manifest.json \
+  --partition test --calibration outputs/energy-run/initial_calibration.json \
+  --library "$DEEPXTB_XTBLOOM_LIBRARY" --output outputs/test-predictions.jsonl
+uv run --locked python -m deepxtb.eval_cli \
+  --manifest outputs/spice-des-v1/manifest.json --partition test \
+  --predictions outputs/test-predictions.jsonl --output outputs/test-report.json
+```
+
+Frozen splits come from manifest metadata (or an explicit `--splits` JSON file).
+Prediction also accepts an unlabeled DATA01 manifest with `--partition all` and
+no calibration argument. It never fabricates labels or fits offsets. The three
+reported routes are the same-library uncorrected xTB baseline, that baseline
+plus the **initial training-only** offset table, and the learned SCC model.
+A missing calibration is recorded as unfitted, and its baseline equals raw xTB.
+The model's final learned element constants never replace the initial table.
+
+Every requested ID receives a JSONL record containing model/data/split/library
+and settings hashes, units, SCC status/iterations and route-specific failure
+reasons. Model/settings/library incompatibilities fail before computation;
+individual SCC failures remain in the output and cause a nonzero CLI exit.
+The offline evaluator performs no native computation. It rejects duplicate or
+unknown IDs, mismatched data identities and invalid successful SCC records;
+missing predictions remain explicit coverage losses. Total and per-atom energy
+MAE/RMSE are conditional on successful labeled frames, with common-success
+comparisons reported separately when route failure sets differ. Unlabeled
+frames contribute to coverage and have no error metrics. Output files refuse
+overwrite.
+
+This interface is energy-only. Force prediction, DPA4, CUDA deployment and
+broad accuracy or novelty claims remain outside its validated scope. The small
+SPICE held-out split is a pipeline check; negative outcomes are retained.
+
+## Configuration-driven CPU energy training
+
+The experimental radial/smooth reference has an energy-only training command.
+It consumes DATA01 total labels in Hartree and structures in bohr, restricted to
+zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB. The declared element
+and charge/multiplicity domain is checked before a solve. The existing DeepMD
+training tool remains a plumbing smoke tool.
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+uv run --locked python -m deepxtb.train_cli --help
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
+  --library /path/to/cpu/libxtbloom.so --output outputs/energy-run
+```
+
+Run these commands in the applicable compute allocation. Paths inside the JSON
+resolve relative to that JSON file. The example freezes all 32 reference frames
+and their molecule-grouped train/validation/test partition before native SCC is
+run; it uses two epochs, a seeded hidden width of eight, and four structures per
+serial-ragged batch. The objective averages squared total-energy errors over
+frames, so atom padding does not change normalization. Test labels are never
+used for calibration, updates or model selection.
+
+`calibration.enabled` fits elemental offsets from training labels and same-build
+uncorrected training baselines only. `rank_deficient_policy` must explicitly be
+`error` or `minimum_norm`; the latter records nonidentifiability rather than
+claiming unique element energies. Calibration requires an enabled elemental
+constant table. Its initial values and fit records are saved separately in
+`initial_calibration.json`, since the model's elemental constants may change
+later. With calibration disabled the file records an explicit empty table.
+
+A new run directory contains resolved configuration, dataset/split/config and
+library identities, fixed `splits.json`, per-epoch training and validation
+metrics, frame coverage and SCC iterations, wall times, and the initial
+calibration. `best` selects validation energy RMSE and `last` preserves the final
+model; both are safe radial inference bundles. Model parameter changes are
+reported separately for the electronic, geometry and fitting branches. The
+current differentiable CPU API performs two native solves per evaluated
+structure (corrected and callback-disabled baseline); calibration adds one
+baseline solve per training frame. The example plans 112 native solves, with
+no force stencils. Metrics distinguish these counts from frame evaluations and
+report a measured epoch-cost estimate.
+
+To repeat a run with the same data and frozen splits, pass its saved
+`resolved_config.json` to the same command with a new output directory. The
+resolved configuration accepts explicit inline split IDs and does not require
+the original input JSON or split-list file.
+
+A failed SCC, invalid energy/temperature, or checked update stops the command,
+records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
+only after all epochs complete, so a later failed epoch cannot leave a previous
+checkpoint looking like a successful run. Validation retains the local
+autograd needed to construct the NN potential and performs no optimizer step.
+This command does not provide force supervision, CUDA/DPA4 training, exact
+optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
+its declared tiny domain.
