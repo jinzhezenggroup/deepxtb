@@ -158,6 +158,20 @@ metrics = scc_train_step(
 
 `self_consistent_torch` 返回的能量数值与 xTBloom native corrected SCC 结果相同，
 但梯度来自最终收敛密度上的 `E_NN` 图，因此 `loss.backward()` 会更新 NN 参数。
+该对象明确标记为 `parameter_gradient_surrogate`：只约定驻定态的一阶参数导数，
+不提供完整的密度、坐标或高阶导数。严格参数训练要求电子温度为零；有限温度训练
+尚未验证，会明确报错。`scc_train_step_implicit` 必须显式提供真正的
+`state_objective_fn(state)`，不能直接对该 surrogate 再做一次状态响应修正。
+
+`XTBloomBackend(sc_bridge=bridge)` 默认继承 bridge 的 SCC 设置；显式冲突的
+方法、后端、温度、线程数、收敛设置和不支持的 warm start 会在计算前报错。
+温度参数默认保持底层 ABI 的 `kBT/Hartree` 单位；从参考数据的 Kelvin 输入时，
+必须显式设置 `electronic_temperature_unit="kelvin"`。换算采用公开 pinned native
+header 的常数。返回 metadata 同时记录 Kelvin 温度和实际传入的 `kBT/Hartree`。
+native 非零温度能量为 Helmholtz 自由能，零温时等于内能；`energy_kind` 请求
+必须与此一致。CPU FP64、非周期 GFN2、radial/smooth native-shell 的 CO 数值
+验收见 `tests/test_stationary_contract.py`，不代表更广化学域或 CUDA 梯度认证。
+
 默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
 `6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
 `force_mode="native"` 后可使用下一段的解析 callback 导数。
@@ -352,16 +366,39 @@ and charge/multiplicity states, resolved SCC settings, and a name/version
 library identity in `metadata.json`. Numeric model tensors are stored in
 `weights.npz` with `allow_pickle=False` loading.
 
-Use `RadialInferenceConfig` to record the resolved configuration and set
-`projection_id="native-shell-v1"` with
-`projection_parameters={"shell_sizes": [..]}`. The fused electronic width is
-exactly twice the sum of those shell sizes; save/load and density inference
-reject any mismatch. Load it with `load_radial_inference_bundle` and call
-`predict_from_features` or `correction_from_density`. The loader reconstructs
-only the built-in radial geometry and the declared native-shell PDM spectrum.
+Version 2 adds the smooth-trace reference. Set `descriptor_parameters` to the
+exact `scale`, `charge_orders` and `spin_orders` used by training, and pair
+`pdm-smooth-trace-v2` with `native-shell-active-ao-v2` for mixed AO counts.
+`projection_parameters={"shell_sizes": [4]}` declares the storage width;
+smooth electronic width is the number of charge plus spin orders per shell.
+Legacy spectrum width remains twice the sum of shell sizes. Version 1
+spectrum bundles remain readable, with their original explicit configuration.
+Load with `load_radial_inference_bundle` and use `correction_from_density`
+(supply `active_ao_counts` for V2), or `predict_from_features` (supply the
+matching `descriptor_id` for smooth precomputed features).
 It rejects unknown representations, malformed tensor names/shapes/dtypes,
 object arrays, unsupported charge/multiplicity states, non-finite runtime
 inputs, path-only library identities, and CUDA devices.
+
+For real zero-temperature CPU SCC, record `library_identity.library_sha256`
+from `inspect_native_library` alongside the library name/version and optional
+published source/header identity. `bundle.make_bridge(library_path=...)`
+requires the selected file hash to match and pass the C ABI preflight. It
+reconstructs the model, radial cutoff, projection width, CPU thread count,
+temperature units and SCC tolerances. A feature-only legacy bundle without
+that hash cannot establish a native deployment contract. For one structure:
+
+```python
+bundle = load_radial_inference_bundle("best")
+result = bundle.self_consistent(structure, library_path=library)
+print(result.energy.item(), result.metadata["scc_converged"])
+```
+
+This entry point computes energy only. Reuse a `make_bridge` result and close
+it explicitly for repeated calculations. The bundle's `validate_structure`
+checks the declared element/state domain before native dispatch. It preserves
+the stationary parameter-gradient surrogate's limitations; no general state
+or higher derivative follows from reloading an energy model.
 
 This bundle is a CPU FP32/FP64 inference format for the radial reference path.
 The `deeptab-108-v1` representation is not serialized by this format until its
@@ -455,10 +492,10 @@ The V2 bridge requires CPU SCC and CPU model tensors, and the CUDA device
 evaluator rejects either smooth descriptor. This experimental reference does
 not establish analytic force training, full DPA4, or CUDA capability.
 
-The safe radial inference bundle remains spectrum-only. Its exporter rejects
-smooth-trace models and mismatched projection identities before writing files,
-even when feature widths agree. Smooth configuration is retained by the separate
-training checkpoint; safe smooth-trace inference bundles remain unsupported.
+The version 2 safe radial inference bundle preserves this smooth configuration
+and rejects mismatched projection identities, scales or power orders even when
+feature widths agree. External geometry callables, CUDA deployment and force
+training are outside its supported reconstruction contract.
 
 ## Saved-model prediction and offline energy evaluation
 
@@ -508,3 +545,55 @@ overwrite.
 This interface is energy-only. Force prediction, DPA4, CUDA deployment and
 broad accuracy or novelty claims remain outside its validated scope. The small
 SPICE held-out split is a pipeline check; negative outcomes are retained.
+
+## Configuration-driven CPU energy training
+
+The experimental radial/smooth reference has an energy-only training command.
+It consumes DATA01 total labels in Hartree and structures in bohr, restricted to
+zero electronic temperature, nonperiodic CPU FP64 GFN2-xTB. The declared element
+and charge/multiplicity domain is checked before a solve. The existing DeepMD
+training tool remains a plumbing smoke tool.
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-des-v1
+uv run --locked python -m deepxtb.train_cli --help
+uv run --locked python -m deepxtb.train_cli examples/spice_energy_cpu.json \
+  --library /path/to/cpu/libxtbloom.so --output outputs/energy-run
+```
+
+Run these commands in the applicable compute allocation. Paths inside the JSON
+resolve relative to that JSON file. The example freezes all 32 reference frames
+and their molecule-grouped train/validation/test partition before native SCC is
+run; it uses two epochs, a seeded hidden width of eight, and four structures per
+serial-ragged batch. The objective averages squared total-energy errors over
+frames, so atom padding does not change normalization. Test labels are never
+used for calibration, updates or model selection.
+
+`calibration.enabled` fits elemental offsets from training labels and same-build
+uncorrected training baselines only. `rank_deficient_policy` must explicitly be
+`error` or `minimum_norm`; the latter records nonidentifiability rather than
+claiming unique element energies. Calibration requires an enabled elemental
+constant table. Its initial values and fit records are saved separately in
+`initial_calibration.json`, since the model's elemental constants may change
+later. With calibration disabled the file records an explicit empty table.
+
+A new run directory contains resolved configuration, dataset/split/config and
+library identities, fixed `splits.json`, per-epoch training and validation
+metrics, frame coverage and SCC iterations, wall times, and the initial
+calibration. `best` selects validation energy RMSE and `last` preserves the final
+model; both are safe radial inference bundles. Model parameter changes are
+reported separately for the electronic, geometry and fitting branches. The
+current differentiable CPU API performs two native solves per evaluated
+structure (corrected and callback-disabled baseline); calibration adds one
+baseline solve per training frame. The example plans 112 native solves, with
+no force stencils. Metrics distinguish these counts from frame evaluations and
+report a measured epoch-cost estimate.
+
+A failed SCC, invalid energy/temperature, or checked update stops the command,
+records `failure.json`, and marks the run `FAIL`. Best/last bundles are emitted
+only after all epochs complete, so a later failed epoch cannot leave a previous
+checkpoint looking like a successful run. Validation retains the local
+autograd needed to construct the NN potential and performs no optimizer step.
+This command does not provide force supervision, CUDA/DPA4 training, exact
+optimizer resume, hyperparameter search, or evidence of learned accuracy beyond
+its declared tiny domain.

@@ -1,0 +1,596 @@
+"""Configuration-driven, energy-only CPU SCC training.
+
+Run ``python -m deepxtb.train_cli --help``. This bounded reference command
+uses the existing checked serial-ragged training step and safe radial bundle;
+it does not implement force training or optimizer resume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+import platform
+import random
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from .backend import (
+    SCCValidationError,
+    StructureInput,
+    XTBloomBackend,
+    _require_strict_scc_metadata,
+)
+from .bundle import (
+    RadialInferenceBundle,
+    RadialInferenceConfig,
+    save_radial_inference_bundle,
+)
+from .dataset import fit_atomic_energy_offsets
+from .descriptor import PDMDescriptorConfig
+from .geometry import radial_feature_dim
+from .model import DeepXTBDPA4Model
+from .native_config import NATIVE_ABI_VERSION, inspect_native_library
+from .reference_data import ReferenceDataset, ReferenceFrame, load_reference_dataset
+from .training import scc_train_batch_step
+
+
+def _canonical(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def _sha256(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _write_json(path: Path, value: object) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _keys(value: object, expected: set[str], name: str) -> dict:
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError(f"{name} requires exactly {sorted(expected)}")
+    return value
+
+
+def _integer(value: object, name: str, *, minimum: int = 1) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _positive(value: object, name: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return float(value)
+
+
+def _path(value: object, parent: Path, name: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a nonempty path string")
+    return (parent / value).resolve()
+
+
+def _validated_splits(dataset: ReferenceDataset, raw: object) -> dict[str, list[str]]:
+    splits = _keys(raw, {"train", "validation", "test"}, "splits")
+    by_id = {frame.frame_id: frame for frame in dataset}
+    seen: set[str] = set()
+    group_partition: dict[str, str] = {}
+    elements: dict[str, set[int]] = {}
+    for partition, frame_ids in splits.items():
+        if not isinstance(frame_ids, list) or not frame_ids:
+            raise ValueError(f"split {partition} must be a nonempty frame-ID array")
+        elements[partition] = set()
+        for frame_id in frame_ids:
+            if not isinstance(frame_id, str) or frame_id not in by_id:
+                raise ValueError(f"unknown split frame ID: {frame_id!r}")
+            if frame_id in seen:
+                raise ValueError(f"duplicate split frame ID: {frame_id}")
+            seen.add(frame_id)
+            frame = by_id[frame_id]
+            previous = group_partition.setdefault(frame.group_id, partition)
+            if previous != partition:
+                raise ValueError(f"molecule group crosses splits: {frame.group_id}")
+            elements[partition].update(int(z) for z in frame.atomic_numbers)
+    if seen != set(by_id):
+        raise ValueError("splits must cover every manifest frame exactly once")
+    if not (elements["validation"] | elements["test"]) <= elements["train"]:
+        raise ValueError("validation/test elements must occur in training")
+    return {key: list(value) for key, value in splits.items()}
+
+
+def _dataset_identity(manifest: Path) -> dict[str, str]:
+    raw = manifest.read_bytes()
+    records = json.loads(raw)["records"]
+    arrays = {
+        entry["arrays"]: _sha256((manifest.parent / entry["arrays"]).read_bytes())
+        for entry in records
+    }
+    manifest_hash = _sha256(raw)
+    return {
+        "manifest_sha256": manifest_hash,
+        "dataset_sha256": _sha256(_canonical({
+            "manifest_sha256": manifest_hash, "arrays_sha256": arrays,
+        })),
+    }
+
+
+def _model_identity(model: DeepXTBDPA4Model) -> str:
+    digest = hashlib.sha256()
+    for name, value in model.state_dict().items():
+        digest.update(name.encode())
+        digest.update(str(value.dtype).encode())
+        digest.update(_canonical(list(value.shape)))
+        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _git_identity(directory: Path) -> dict[str, object]:
+    result: dict[str, object] = {"commit": None, "dirty": None}
+    try:
+        result["commit"] = subprocess.check_output(
+            ["git", "-C", str(directory), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        result["dirty"] = bool(subprocess.check_output(
+            ["git", "-C", str(directory), "status", "--porcelain"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip())
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return result
+
+
+def _structure(frame: ReferenceFrame) -> StructureInput:
+    return StructureInput(
+        frame.atomic_numbers, frame.positions,
+        charge=frame.charge, multiplicity=frame.multiplicity,
+    )
+
+
+def _check_result(metadata: dict, frame: ReferenceFrame) -> None:
+    _require_strict_scc_metadata(
+        metadata, member=frame.frame_id, consumer="CPU energy trainer"
+    )
+    if (
+        metadata.get("scc_validation") != "strict"
+        or metadata.get("scc_valid") is not True
+        or metadata.get("scc_converged") is not True
+        or metadata.get("scc_status") != 0
+    ):
+        raise ValueError(f"{frame.frame_id}: missing strict SCC convergence evidence")
+    if (
+        metadata.get("energy_kind") != "internal_energy"
+        or metadata.get("energy_unit") != "hartree"
+        or metadata.get("native_electronic_temperature") != 0.0
+    ):
+        raise ValueError(f"{frame.frame_id}: incompatible SCC energy/temperature")
+    _integer(metadata.get("scc_iterations"), "scc_iterations")
+
+
+class _ObservedBatchBridge:
+    """Record the existing batch helper's solves without retaining graphs."""
+
+    def __init__(self, bridge: Any) -> None:
+        self.bridge = bridge
+        self.frames: list[ReferenceFrame] = []
+        self.records: list[dict] = []
+
+    def self_consistent_torch_batch(self, *args: Any, **kwargs: Any) -> Any:
+        started = time.perf_counter()
+        result = self.bridge.self_consistent_torch_batch(*args, **kwargs)
+        self.last_wall_seconds = time.perf_counter() - started
+        if len(result.metadata) != len(self.frames):
+            raise ValueError("SCC batch returned incomplete member metadata")
+        for frame, metadata in zip(self.frames, result.metadata, strict=True):
+            _check_result(metadata, frame)
+            self.records.append({
+                "frame_id": frame.frame_id,
+                "scc_iterations": int(metadata["scc_iterations"]),
+                "scc_status": 0,
+            })
+        return result
+
+
+def _validation(
+    model: DeepXTBDPA4Model, bridge: Any, backend: XTBloomBackend,
+    frames: list[ReferenceFrame],
+) -> dict[str, object]:
+    # NN potential construction needs autograd even during evaluation.
+    model.eval()
+    records = []
+    with torch.enable_grad():
+        for frame in frames:
+            started = time.perf_counter()
+            result = bridge.self_consistent_torch(
+                _structure(frame), correction_model=model, backend=backend,
+                request_forces=False,
+            )
+            _check_result(result.metadata, frame)
+            prediction = float(result.energy.detach().cpu())
+            if not math.isfinite(prediction):
+                raise ValueError(f"{frame.frame_id}: nonfinite validation energy")
+            records.append({
+                "frame_id": frame.frame_id,
+                "energy_hartree": prediction,
+                "reference_energy_hartree": frame.energy,
+                "scc_iterations": int(result.metadata["scc_iterations"]),
+                "scc_status": 0,
+                "wall_seconds": time.perf_counter() - started,
+            })
+    errors = np.array([
+        row["energy_hartree"] - row["reference_energy_hartree"] for row in records
+    ])
+    model.train()
+    return {
+        "energy_mae_hartree": float(np.mean(np.abs(errors))),
+        "energy_rmse_hartree": float(np.sqrt(np.mean(errors**2))),
+        "expected": len(frames), "successful": len(records), "failed": 0,
+        "coverage": len(records) / len(frames), "records": records,
+    }
+
+
+def run_training(
+    config_path: str | Path, *, library_path: str | Path,
+    output: str | Path,
+    bridge_factory: Callable[[RadialInferenceBundle, str | Path], Any] | None = None,
+    library_identity: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Train once in a new directory; internal injection supports fake tests.
+
+    The command-line interface always uses the native bridge and its checked
+    library discovery. Injection is not exposed as a user-facing fallback.
+    """
+    config_path = Path(config_path).resolve()
+    config = _keys(json.loads(config_path.read_text()), {
+        "format", "version", "manifest", "splits", "inference", "head",
+        "optimization", "calibration",
+    }, "training config")
+    if (
+        config["format"] != "deepxtb.energy_training"
+        or type(config["version"]) is not int or config["version"] != 1
+    ):
+        raise ValueError("unsupported energy-training configuration version")
+    head = _keys(config["head"], {
+        "hidden_dim", "output_scale", "fit_element_constants",
+    }, "head")
+    _integer(head["hidden_dim"], "hidden_dim")
+    _positive(head["output_scale"], "output_scale")
+    if head["hidden_dim"] > 2048 or head["output_scale"] > 1.0e6:
+        raise ValueError("head exceeds the safe inference-bundle size limits")
+    if type(head["fit_element_constants"]) is not bool:
+        raise ValueError("fit_element_constants must be boolean")
+    optimization = _keys(config["optimization"], {
+        "seed", "epochs", "batch_size", "learning_rate", "shuffle",
+    }, "optimization")
+    seed = _integer(optimization["seed"], "seed", minimum=0)
+    epochs = _integer(optimization["epochs"], "epochs")
+    batch_size = _integer(optimization["batch_size"], "batch_size")
+    learning_rate = _positive(optimization["learning_rate"], "learning_rate")
+    if type(optimization["shuffle"]) is not bool:
+        raise ValueError("shuffle must be boolean")
+    calibration = _keys(config["calibration"], {
+        "enabled", "rank_deficient_policy",
+    }, "calibration")
+    if type(calibration["enabled"]) is not bool:
+        raise ValueError("calibration.enabled must be boolean")
+    if calibration["enabled"] and not head["fit_element_constants"]:
+        raise ValueError("initial calibration requires fit_element_constants=true")
+    policy = calibration["rank_deficient_policy"]
+    if policy not in {"error", "minimum_norm"}:
+        raise ValueError("rank_deficient_policy must be error or minimum_norm")
+    manifest = _path(config["manifest"], config_path.parent, "manifest")
+    dataset = load_reference_dataset(manifest, require_energy=True)
+    raw_splits = (
+        dataset.metadata.get("splits") if config["splits"] == "manifest"
+        else json.loads(_path(
+            config["splits"], config_path.parent, "splits"
+        ).read_text())
+    )
+    splits = _validated_splits(dataset, raw_splits)
+    identities = {**_dataset_identity(manifest),
+                  "split_sha256": _sha256(_canonical(splits))}
+    inference = copy.deepcopy(config["inference"])
+    if not isinstance(inference, dict):
+        raise ValueError("inference must be an object")
+    if library_identity is None:
+        report = inspect_native_library(library_path, kind="cpu")
+        if not report.usable:
+            raise ValueError(report.describe_failure())
+        library_identity = {
+            "name": "xtbloom", "version": f"c-abi-{NATIVE_ABI_VERSION}",
+            "library_sha256": str(report.library_sha256),
+            "abi_version": str(NATIVE_ABI_VERSION),
+        }
+    inference["library_identity"] = dict(library_identity)
+    inference_config = RadialInferenceConfig.from_dict(inference)
+    if (
+        inference_config.scc_settings["electronic_temperature"] != 0.0
+        or inference_config.scc_settings.get("energy_kind") != "internal_energy"
+    ):
+        raise ValueError("energy training requires zero-temperature internal_energy")
+    if inference_config.descriptor_id not in {
+        "pdm-smooth-trace-v1", "pdm-smooth-trace-v2",
+    }:
+        raise ValueError("CPU energy training requires the smooth reference descriptor")
+    for frame in dataset:
+        if frame.energy_kind != "total" or frame.electronic_temperature != 0.0:
+            raise ValueError(
+                f"{frame.frame_id}: expected zero-temperature total labels"
+            )
+        if not set(frame.atomic_numbers) <= set(
+            inference_config.supported_atomic_numbers
+        ) or (frame.charge, frame.multiplicity) not in (
+            inference_config.supported_states
+        ):
+            raise ValueError(f"{frame.frame_id}: outside the configured model domain")
+    by_id = {frame.frame_id: frame for frame in dataset}
+    train = [by_id[frame_id] for frame_id in splits["train"]]
+    validation = [by_id[frame_id] for frame_id in splits["validation"]]
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(inference_config.scc_settings.get("cpu_threads", 1))
+    descriptor = PDMDescriptorConfig(
+        mode="smooth_trace", descriptor_id=inference_config.descriptor_id,
+        projection_id=inference_config.projection_id,
+        **inference_config.descriptor_parameters,
+    )
+    model = DeepXTBDPA4Model(
+        radial_feature_dim(inference_config.n_radial), inference_config.electronic_dim,
+        max_atomic_number=max(inference_config.supported_atomic_numbers),
+        descriptor_config=descriptor, **head,
+    ).double()
+    initial_parameters = {
+        name: value.detach().clone() for name, value in model.named_parameters()
+    }
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    resolved = {
+        **config, "manifest": str(manifest), "splits": splits,
+        "inference": inference_config.as_dict(),
+    }
+    run_identity = {
+        **identities,
+        "input_config_sha256": _sha256(config_path.read_bytes()),
+        "resolved_config_sha256": _sha256(_canonical(resolved)),
+        "git": _git_identity(Path(__file__).resolve().parent.parent),
+        "python": platform.python_version(), "torch": torch.__version__,
+        "numpy": np.__version__, "seed": seed,
+        "hostname": platform.node(), "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "invocation": {
+            "config": str(config_path), "library_path": str(library_path),
+            "output": str(output),
+        },
+        "library_identity": dict(library_identity),
+        "scc_settings": dict(inference_config.scc_settings),
+        "derivative_mode": "parameter_gradient_surrogate",
+        "objective": "mean_squared_total_energy_per_frame",
+    }
+    lock = Path(__file__).resolve().parent.parent / "uv.lock"
+    run_identity["uv_lock_sha256"] = (
+        _sha256(lock.read_bytes()) if lock.exists() else None
+    )
+    _write_json(output / "resolved_config.json", resolved)
+    _write_json(output / "splits.json", splits)
+    _write_json(output / "run_identity.json", run_identity)
+    history: dict[str, Any] = {
+        "status": "RUNNING", "identity": run_identity, "epochs": [],
+        "best_epoch": None, "failures": [], "scc_failures": [],
+        "test_partition_used_for_training_or_selection": False,
+        "scc_cost_contract": {
+            "differentiable_frame_native_solves": 2,
+            "explanation": "one corrected plus one callback-disabled baseline solve",
+            "initial_calibration_baseline_solves": (
+                len(train) if calibration["enabled"] else 0
+            ),
+            "planned_native_solves": (
+                (len(train) if calibration["enabled"] else 0)
+                + 2 * epochs * (len(train) + len(validation))
+            ),
+            "no_force_stencils": True,
+        },
+    }
+    _write_json(output / "metrics.json", history)
+    bridge = None
+    stage = "construct native bridge"
+    current_ids: list[str] = []
+    started_run = time.perf_counter()
+    try:
+        bundle = RadialInferenceBundle(model=model, config=inference_config)
+        bridge = (
+            bridge_factory(bundle, library_path) if bridge_factory is not None
+            else bundle.make_bridge(library_path=library_path)
+        )
+        backend = XTBloomBackend(sc_bridge=bridge)
+        stage = "training-only initial calibration"
+        offsets: dict[str, float] = {}
+        fit = None
+        calibration_records = []
+        if calibration["enabled"]:
+            baselines = []
+            for frame in train:
+                started = time.perf_counter()
+                current_ids = [frame.frame_id]
+                value = float(bridge.baseline_energy(_structure(frame)))
+                if not math.isfinite(value):
+                    raise ValueError(f"{frame.frame_id}: nonfinite baseline")
+                baselines.append(value)
+                calibration_records.append({
+                    "frame_id": frame.frame_id,
+                    "baseline_energy_hartree": value,
+                    "reference_energy_hartree": frame.energy,
+                    "wall_seconds": time.perf_counter() - started,
+                })
+            fit = fit_atomic_energy_offsets(
+                [frame.atomic_numbers for frame in train],
+                [frame.energy for frame in train], baselines,
+            )
+            if fit.rank < len(fit.atomic_numbers) and policy == "error":
+                raise ValueError(
+                    f"rank-deficient calibration: rank={fit.rank}, "
+                    f"elements={len(fit.atomic_numbers)}; minimum_norm requires opt-in"
+                )
+            offsets = {str(z): value for z, value in fit.as_dict().items()}
+            with torch.no_grad():
+                for z, value in fit.as_dict().items():
+                    model.element_constants[z] = value
+        _write_json(output / "initial_calibration.json", {
+            "format": "deepxtb.initial_calibration", "version": 1,
+            "fitted": calibration["enabled"], "offsets_hartree": offsets,
+            "training_frame_ids": splits["train"],
+            "training_group_ids": sorted({frame.group_id for frame in train}),
+            "rank": None if fit is None else fit.rank,
+            "number_of_elements": None if fit is None else len(fit.atomic_numbers),
+            "identifiable": (
+                None if fit is None else fit.rank == len(fit.atomic_numbers)
+            ),
+            "rank_deficient_policy": policy,
+            "rms_before_hartree": None if fit is None else fit.rms_before,
+            "rms_after_hartree": None if fit is None else fit.rms_after,
+            "records": calibration_records,
+            "library_identity": dict(library_identity),
+            "scc_settings": dict(inference_config.scc_settings), **identities,
+        })
+        optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+        observed = _ObservedBatchBridge(bridge)
+        generator = np.random.default_rng(seed)
+        best_rmse = math.inf
+        best_state = None
+        for epoch in range(1, epochs + 1):
+            started_epoch = time.perf_counter()
+            stage = f"epoch {epoch} training"
+            model.train()
+            order = generator.permutation(len(train)) if optimization["shuffle"] else (
+                np.arange(len(train))
+            )
+            batches = []
+            observed.records = []
+            for start in range(0, len(train), batch_size):
+                frames = [
+                    train[int(index)] for index in order[start:start + batch_size]
+                ]
+                current_ids = [frame.frame_id for frame in frames]
+                observed.frames = frames
+                values = scc_train_batch_step(
+                    model, observed, [_structure(frame) for frame in frames],
+                    [frame.energy for frame in frames], optimizer,
+                    force_weight=0.0, backend=backend,
+                )
+                if "first_update_model_sha256" not in history:
+                    history["first_update_model_sha256"] = _model_identity(model)
+                batches.append({
+                    "frame_ids": current_ids, **values,
+                    "scc_wall_seconds": observed.last_wall_seconds,
+                    "scc_wall_seconds_per_frame_mean": (
+                        observed.last_wall_seconds / len(frames)
+                    ),
+                })
+            stage = f"epoch {epoch} validation"
+            current_ids = splits["validation"]
+            validation_metrics = _validation(model, bridge, backend, validation)
+            mean_loss = sum(
+                row["energy_loss"] * len(row["frame_ids"]) for row in batches
+            ) / len(train)
+            history["epochs"].append({
+                "epoch": epoch, "training_energy_mse_hartree2": mean_loss,
+                "training_expected": len(train), "training_successful": len(train),
+                "training_coverage": 1.0, "training_batches": batches,
+                "training_scc": list(observed.records),
+                "validation": validation_metrics,
+                "wall_seconds": time.perf_counter() - started_epoch,
+            })
+            history["estimated_total_epoch_wall_seconds"] = (
+                sum(row["wall_seconds"] for row in history["epochs"]) / epoch
+                * epochs
+            )
+            rmse = validation_metrics["energy_rmse_hartree"]
+            if rmse < best_rmse:
+                best_rmse = rmse
+                best_state = copy.deepcopy(model.state_dict())
+                history["best_epoch"] = epoch
+            _write_json(output / "metrics.json", history)
+        history["parameter_changes_l2"] = {
+            branch: math.sqrt(sum(
+                float((value.detach() - initial_parameters[name]).square().sum())
+                for name, value in model.named_parameters() if name.startswith(branch)
+            )) for branch in ("electronic_encoder", "fitting", "geometry_encoder")
+        }
+        stage = "save completed best/last inference bundles"
+        # No successful-looking bundles are emitted after an SCC/update failure.
+        save_radial_inference_bundle(model, output / "last", config=inference_config)
+        assert best_state is not None
+        model.load_state_dict(best_state)
+        save_radial_inference_bundle(model, output / "best", config=inference_config)
+        history["status"] = "PASS"
+        history["wall_seconds"] = time.perf_counter() - started_run
+        history["best_validation_rmse_hartree"] = best_rmse
+        history["bundle_sha256"] = {
+            name: _sha256(_canonical({
+                file: _sha256((output / name / file).read_bytes())
+                for file in ("metadata.json", "weights.npz")
+            })) for name in ("best", "last")
+        }
+        _write_json(output / "metrics.json", history)
+        return history
+    except Exception as error:
+        failure = {
+            "status": "FAIL", "stage": stage, "frame_ids": current_ids,
+            "exception": type(error).__name__, "reason": str(error),
+            "scc_iterations": (
+                None if getattr(error, "iterations", None) is None
+                else np.asarray(error.iterations).tolist()
+            ),
+            "scc_member": getattr(error, "member", None),
+        }
+        history["status"] = "FAIL"
+        history["wall_seconds"] = time.perf_counter() - started_run
+        history["failures"].append(failure)
+        if isinstance(error, SCCValidationError):
+            history["scc_failures"].append(failure)
+        _write_json(output / "failure.json", failure)
+        _write_json(output / "metrics.json", history)
+        raise
+    finally:
+        if bridge is not None:
+            bridge.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path, help="versioned energy-training JSON")
+    parser.add_argument(
+        "--library", required=True, type=Path, help="CPU xTBloom library"
+    )
+    parser.add_argument("--output", required=True, type=Path, help="new run directory")
+    args = parser.parse_args(argv)
+    try:
+        result = run_training(
+            args.config, library_path=args.library, output=args.output
+        )
+    except Exception as error:
+        parser.exit(1, f"DeepXTB energy training: {error}\n")
+    print(json.dumps({"status": result["status"], "best_epoch": result["best_epoch"]}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

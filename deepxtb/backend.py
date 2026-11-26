@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from .scc_settings import temperature_in_hartree
 from .state import ChargeSpinCondition, validate_electronic_state
 
 
@@ -455,21 +456,35 @@ class XTBloomBackend:
         method: str = "GFN2-xTB",
         *,
         backend: str = "auto",
-        cpu_threads: int = 1,
-        electronic_temperature: float = 0.0,
-        max_scc_iterations: int = 250,
-        charge_tolerance: float = 1.0e-6,
-        energy_tolerance: float = 1.0e-8,
+        cpu_threads: int | None = None,
+        electronic_temperature: float | None = None,
+        electronic_temperature_unit: str = "hartree",
+        energy_kind: str | None = None,
+        max_scc_iterations: int | None = None,
+        charge_tolerance: float | None = None,
+        energy_tolerance: float | None = None,
         warm_start: bool = False,
         sc_bridge: SCCBridge | None = None,
     ) -> None:
         self.method = str(method)
         self.backend = backend
-        self.cpu_threads = int(cpu_threads)
-        self.electronic_temperature = float(electronic_temperature)
-        self.max_scc_iterations = int(max_scc_iterations)
-        self.charge_tolerance = float(charge_tolerance)
-        self.energy_tolerance = float(energy_tolerance)
+        def resolve(name, value, default):
+            return getattr(sc_bridge, name, default) if value is None else value
+
+        self.cpu_threads = resolve("cpu_threads", cpu_threads, 1)
+        self.electronic_temperature = (
+            resolve("electronic_temperature", None, 0.0)
+            if electronic_temperature is None else temperature_in_hartree(
+                electronic_temperature, electronic_temperature_unit,
+            )
+        )
+        self.energy_kind = energy_kind if energy_kind is not None else (
+            "internal_energy" if self.electronic_temperature == 0
+            else "helmholtz_free_energy"
+        )
+        self.max_scc_iterations = resolve("max_scc_iterations", max_scc_iterations, 250)
+        self.charge_tolerance = resolve("charge_tolerance", charge_tolerance, 1e-6)
+        self.energy_tolerance = resolve("energy_tolerance", energy_tolerance, 1e-8)
         self.warm_start = bool(warm_start)
         self.sc_bridge = sc_bridge
 
