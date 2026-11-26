@@ -17,8 +17,8 @@ from deepxtb import (
     SCCValidationError,
     load_radial_inference_bundle,
     save_reference_dataset,
+    train_cli,
 )
-from deepxtb import train_cli
 
 IDENTITY = {"name": "fake-test-library", "version": "1", "library_sha256": "a" * 64}
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "spice_energy_cpu.json"
