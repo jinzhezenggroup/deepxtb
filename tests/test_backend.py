@@ -1164,6 +1164,21 @@ def test_diagnostic_singlepoint_exposes_finite_unconverged_state() -> None:
     assert "scc_converged=False" in result.metadata["scc_validation_error"]
 
 
+def test_mixed_ao_scc_rejects_model_moved_off_cpu() -> None:
+    bridge = _fake_native_bridge(_FakeNativeLibrary(2))
+    config = PDMDescriptorConfig(
+        mode="smooth_trace", projection_id="native-shell-active-ao-v2"
+    )
+    model = DeepXTBDPA4Model(19, 8, descriptor_config=config)
+    bridge.model = model
+    model.to("meta")
+
+    with pytest.raises(ValueError, match="requires CPU native SCC and CPU model"):
+        bridge.diagnostic_singlepoint(
+            _validation_test_structure(), callback_enabled=True
+        )
+
+
 def test_baseline_energy_rejects_unconverged_scc() -> None:
     bridge = _fake_native_bridge(_FakeNativeLibrary(2, converged=0, iterations=12))
 

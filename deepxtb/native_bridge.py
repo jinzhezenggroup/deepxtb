@@ -361,13 +361,7 @@ class NativeSCCBridge(SCCBridge):
                     "smooth_trace descriptor requires projection_id="
                     f"native-shell-v1 or {NATIVE_SHELL_ACTIVE_AO_PROJECTION}"
                 )
-            if model.descriptor_config.uses_active_ao_counts and (
-                native_backend != "cpu" or parameter.device.type != "cpu"
-            ):
-                raise ValueError(
-                    f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU native SCC "
-                    "and CPU model parameters"
-                )
+            self._check_active_ao_devices(model, native_backend)
         if native_backend == "cuda-device" and geometry_builder is not None:
             raise ValueError(
                 "cuda-device currently uses the built-in radial geometry evaluator; "
@@ -431,6 +425,19 @@ class NativeSCCBridge(SCCBridge):
                 self._context, self._callback, None
             )
             self._check_status(status, "installing DeepXTB callback")
+
+    @staticmethod
+    def _check_active_ao_devices(
+        model: DeepXTBDPA4Model, native_backend: str
+    ) -> None:
+        if model.descriptor_config.uses_active_ao_counts and (
+            native_backend != "cpu"
+            or any(parameter.device.type != "cpu" for parameter in model.parameters())
+        ):
+            raise ValueError(
+                f"{NATIVE_SHELL_ACTIVE_AO_PROJECTION} requires CPU native SCC "
+                "and CPU model parameters"
+            )
 
     @staticmethod
     def _load_library(
@@ -1245,6 +1252,8 @@ class NativeSCCBridge(SCCBridge):
 
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
+        if callback_enabled:
+            self._check_active_ao_devices(self.model, self.native_backend)
 
         numbers = np.ascontiguousarray(structure.atomic_numbers, dtype=np.int32)
         positions = np.ascontiguousarray(structure.positions, dtype=np.float64)
