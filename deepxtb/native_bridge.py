@@ -307,6 +307,7 @@ class NativeSCCBridge(SCCBridge):
         projection_width: int | None = None,
         projection_mode: str = "auto",
         force_mode: str = "finite_difference",
+        force_parameter_gradient_mode: str = "finite_difference_total_scc",
         finite_difference_step: float = 1.0e-4,
         native_backend: str = "cpu",
         device_training: bool = False,
@@ -343,6 +344,11 @@ class NativeSCCBridge(SCCBridge):
             )
         if force_mode not in {"finite_difference", "native"}:
             raise ValueError("force_mode must be 'finite_difference' or 'native'")
+        if force_parameter_gradient_mode != "finite_difference_total_scc":
+            raise ValueError(
+                "force_parameter_gradient_mode must be 'finite_difference_total_scc'; "
+                "fixed-density analytic force gradients are unsupported"
+            )
         if native_backend not in {"cpu", "cuda-host-staged", "cuda-device"}:
             raise ValueError(
                 "native_backend must be 'cpu', 'cuda-host-staged', or 'cuda-device'"
@@ -403,6 +409,7 @@ class NativeSCCBridge(SCCBridge):
         )
         self.projection_mode = projection_mode
         self.force_mode = force_mode
+        self.force_parameter_gradient_mode = force_parameter_gradient_mode
         self.finite_difference_step = float(finite_difference_step)
         self.native_backend = native_backend
         self.device_training = bool(device_training)
@@ -1861,13 +1868,13 @@ class NativeSCCBridge(SCCBridge):
         numerically identical to the native corrected SCC energy while
         ``backward()`` reaches model parameters.
 
-        When ``request_forces`` is true, ``force_mode="native"`` uses the
-        callback's analytic geometry/projection derivative and applies the
-        same zero-value graph splice to the native total force.  The default
-        ``force_mode="finite_difference"`` instead central-differences
-        complete corrected SCC energies (``6 * natom`` additional solves).
-        The latter is slower but remains the reference when an external
-        geometry builder has no native derivative seam.
+        When ``request_forces`` is true, both forward modes differentiate
+        complete corrected SCC energies for the parameter gradient (``6 *
+        natom`` additional solves). ``force_mode="native"`` preserves the
+        native analytic forward force with that difference graph as its
+        backward surrogate. ``force_mode="finite_difference"`` uses the
+        difference value as well. A fixed-density callback force graph is
+        insufficient for strict force supervision.
 
         The ``cuda-device`` backend supports differentiable energy and force
         training when the bridge was created with ``device_training=True``.
@@ -1902,6 +1909,7 @@ class NativeSCCBridge(SCCBridge):
         if not isinstance(structure, StructureInput):
             raise TypeError("structure must be a StructureInput")
         use_analytic_forces = request_forces and self.force_mode == "native"
+        corrected_solves = 0
 
         def corrected_energy(
             current_structure: StructureInput,
@@ -1909,6 +1917,8 @@ class NativeSCCBridge(SCCBridge):
             request_native_forces: bool = False,
             context: str = "corrected SCC solve",
         ) -> tuple[BackendResult, torch.Tensor]:
+            nonlocal corrected_solves
+            corrected_solves += 1
             native = self._compute_native_checked(
                 context,
                 current_structure,
@@ -1936,6 +1946,14 @@ class NativeSCCBridge(SCCBridge):
                 corrected, energy = corrected_energy(
                     structure, request_native_forces=use_analytic_forces
                 )
+                if (
+                    use_analytic_forces
+                    and self._last_correction_force_tensor is None
+                ):
+                    raise RuntimeError(
+                        "xTBloom completed without an analytic force callback; "
+                        "cannot return a complete native forward force"
+                    )
                 converged_state = self._last_density_state_tensor
                 baseline = self._compute_native_checked(
                     "baseline SCC solve",
@@ -1946,63 +1964,52 @@ class NativeSCCBridge(SCCBridge):
 
                 force_tensor: torch.Tensor | None = None
                 if request_forces:
-                    if use_analytic_forces:
-                        correction_force = self._last_correction_force_tensor
-                        if correction_force is None:
-                            raise RuntimeError(
-                                "xTBloom completed without an analytic force callback; "
-                                "cannot build a differentiable SCC force surrogate"
+                    step = self.finite_difference_step
+                    force_values: list[torch.Tensor] = []
+                    for atom in range(structure.positions.shape[0]):
+                        axis_values: list[torch.Tensor] = []
+                        for axis in range(3):
+                            displaced = structure.positions.copy()
+                            displaced[atom, axis] += step
+                            plus_structure = StructureInput(
+                                structure.atomic_numbers,
+                                displaced,
+                                charge=structure.charge,
+                                multiplicity=structure.multiplicity,
                             )
+                            _, plus_energy = corrected_energy(
+                                plus_structure,
+                                context=(
+                                    f"force stencil atom={atom} axis={axis} sign=+"
+                                ),
+                            )
+                            displaced[atom, axis] -= 2.0 * step
+                            minus_structure = StructureInput(
+                                structure.atomic_numbers,
+                                displaced,
+                                charge=structure.charge,
+                                multiplicity=structure.multiplicity,
+                            )
+                            _, minus_energy = corrected_energy(
+                                minus_structure,
+                                context=(
+                                    f"force stencil atom={atom} axis={axis} sign=-"
+                                ),
+                            )
+                            axis_values.append(
+                                -(plus_energy - minus_energy) / (2.0 * step)
+                            )
+                        force_values.append(torch.stack(axis_values))
+                    force_tensor = torch.stack(force_values)
+                    if use_analytic_forces:
                         native_force = torch.as_tensor(
                             corrected.forces,
-                            device=correction_force.device,
-                            dtype=correction_force.dtype,
+                            device=force_tensor.device,
+                            dtype=force_tensor.dtype,
                         )
-                        force_tensor = (
-                            native_force
-                            + correction_force
-                            - correction_force.detach()
+                        force_tensor = native_force + (
+                            force_tensor - force_tensor.detach()
                         )
-                    else:
-                        step = self.finite_difference_step
-                        force_values: list[torch.Tensor] = []
-                        for atom in range(structure.positions.shape[0]):
-                            axis_values: list[torch.Tensor] = []
-                            for axis in range(3):
-                                displaced = structure.positions.copy()
-                                displaced[atom, axis] += step
-                                plus_structure = StructureInput(
-                                    structure.atomic_numbers,
-                                    displaced,
-                                    charge=structure.charge,
-                                    multiplicity=structure.multiplicity,
-                                )
-                                _, plus_energy = corrected_energy(
-                                    plus_structure,
-                                    context=(
-                                        f"force stencil atom={atom} "
-                                        f"axis={axis} sign=+"
-                                    ),
-                                )
-                                displaced[atom, axis] -= 2.0 * step
-                                minus_structure = StructureInput(
-                                    structure.atomic_numbers,
-                                    displaced,
-                                    charge=structure.charge,
-                                    multiplicity=structure.multiplicity,
-                                )
-                                _, minus_energy = corrected_energy(
-                                    minus_structure,
-                                    context=(
-                                        f"force stencil atom={atom} "
-                                        f"axis={axis} sign=-"
-                                    ),
-                                )
-                                axis_values.append(
-                                    -(plus_energy - minus_energy) / (2.0 * step)
-                                )
-                            force_values.append(torch.stack(axis_values))
-                        force_tensor = torch.stack(force_values)
 
                 metadata = dict(corrected.metadata)
                 metadata.update(
@@ -2027,6 +2034,20 @@ class NativeSCCBridge(SCCBridge):
                             else None
                         ),
                         "strict_nn_forces": bool(request_forces),
+                        "force_forward_mode": (
+                            "native" if use_analytic_forces else "finite_difference"
+                            if request_forces else "none"
+                        ),
+                        "force_parameter_gradient_mode": (
+                            "finite_difference_total_scc" if request_forces else "none"
+                        ),
+                        "force_finite_difference_step": (
+                            self.finite_difference_step if request_forces else None
+                        ),
+                        "corrected_scc_solves": corrected_solves,
+                        "baseline_scc_solves": 1,
+                        "force_displaced_scc_solves": corrected_solves - 1,
+                        "total_scc_solves": corrected_solves + 1,
                         "end_to_end_scc": True,
                         "gradient_splice": "native_value_plus_final_nn_graph",
                         "energy_derivative_mode": "parameter_gradient_surrogate",

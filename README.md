@@ -176,7 +176,11 @@ native 非零温度能量为 Helmholtz 自由能，零温时等于内能；`ener
 
 默认严格力训练对完整校正 SCC 能量做中心差分（每个结构额外需要
 `6 * natom` 次 SCC），这样包含 SCC 响应且同样能对 NN 参数反传；切换到
-`force_mode="native"` 后可使用下一段的解析 callback 导数。
+`force_mode="native"` 后保留原生解析前向力，反向参数梯度仍来自同一完整 SCC
+差分图。两种训练模式均需要 `1 + 6 * natom` 次 corrected SCC 和一次 baseline
+SCC；只请求能量时各一次。metadata 分别记录 `force_forward_mode`、
+`force_parameter_gradient_mode`、坐标差分步长以及实际 corrected/baseline/位移
+求解次数。不支持把固定密度 callback 的力导数用作完整自洽训练梯度。
 
 所有训练更新都会先清除旧梯度，检查目标和每个实际参与训练的梯度有限，
 确认后才调用 optimizer；冻结分支和当前目标未使用的参数会被明确跳过，
@@ -332,7 +336,8 @@ python $DEEPXTB_ROOT/tools/train_deepmd_nopbc.py
 stationary gradient）。force objective 的参数-力混合导数目前仍保留完整 SCC
 中心差分训练 fallback（每个结构额外需要 `6 * natom` 次 SCC），以保证训练梯度
 正确且可回归；推理/serving 的 `force_mode="native"` 不做任何位移。需要更快的
-解析 callback 力时，可使用 CPU 或 `cuda-host-staged`。CUDA SCC + host-staged
+解析前向力时，可使用 CPU 或 `cuda-host-staged`；CPU 严格力训练仍需上述完整
+SCC 差分，不能据此声称实现了解析混合响应。CUDA SCC + host-staged
 训练可在 Slurm GPU 上改用 CUDA shared library：
 
 ```bash
