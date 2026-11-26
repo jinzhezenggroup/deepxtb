@@ -1,0 +1,93 @@
+# CPU GFN2-xTB reference build and acceptance
+
+This reference path compares a zero-correction model to an uncorrected
+calculation from the same CPU shared library. It uses the published
+[xTBloom source at `2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3`](https://github.com/jinzhezenggroup/xtbloom/tree/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
+and the C ABI v1 in `include/xtbloom/xtbloom.h`. No xTBloom Python package
+is needed for this route.
+
+## Build from a clean checkout
+
+Use Linux x86-64 with glibc 2.27 or newer, Git, CMake 3.24 or newer, a
+C++ compiler, curl, and unzip. The published xTBloom
+[dependency manifest](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/cmake/3rdparty/scipy_openblas32_manifest.json)
+pins a single LP64 OpenBLAS provider with both CBLAS and LAPACKE. Keep the
+extracted wheel tree intact so the provider can load its bundled dependencies.
+Use a new build directory outside the source and keep the provider available
+at runtime.
+
+```bash
+set -euo pipefail
+
+native_root=$(mktemp -d "${TMPDIR:-/tmp}/deepxtb-native-cpu.XXXXXX")
+src="$native_root/xtbloom"
+build="$native_root/build"
+revision=2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3
+git clone https://github.com/jinzhezenggroup/xtbloom.git "$src"
+git -C "$src" checkout --detach "$revision"
+test "$(git -C "$src" rev-parse HEAD)" = "$revision"
+test -z "$(git -C "$src" status --porcelain)"
+
+wheel_url=https://files.pythonhosted.org/packages/89/d1/e201ef4ff4cb22a30bbba58a6917a1ee097c685b8d8ac0165f66149731bf/scipy_openblas32-0.3.34.0.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+wheel="$native_root/${wheel_url##*/}"
+curl --fail --location --output "$wheel" "$wheel_url"
+printf '%s  %s\n' \
+  5b5df658f32271b3115d845ea91b19bed190591b55d27d9b5399b83071c68ea1 \
+  "$wheel" | sha256sum --check
+unzip -q "$wheel" -d "$native_root/openblas"
+provider="$native_root/openblas/scipy_openblas32/lib/libscipy_openblas.so"
+printf '%s  %s\n' \
+  b2dfe24b9aa11cf1d1cec8edbca9423b50cfd186b486d59dd4efe45826261a98 \
+  "$provider" | sha256sum --check
+
+cmake --version
+cmake -S "$src" -B "$build" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON \
+  -DXTBLOOM_ENABLE_CUDA=OFF \
+  -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
+  -DXTBLOOM_BUILD_TESTS=OFF \
+  -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=OFF \
+  -DXTBLOOM_CPU_LINALG_LIBRARY="$provider"
+cmake --build "$build" --parallel 2
+
+header="$src/include/xtbloom/xtbloom.h"
+export DEEPXTB_XTBLOOM_LIBRARY="$build/libxtbloom.so"
+git -C "$src" rev-parse HEAD
+sha256sum "$header" "$provider" "$DEEPXTB_XTBLOOM_LIBRARY"
+```
+
+Save the configure/build output with the compiler version, xTBloom commit,
+and hashes. The library hash identifies the resulting build and can vary
+with the toolchain.
+
+## Preflight and run the zero-correction check
+
+From the DeepXTB checkout, with its locked development environment prepared
+(`uv sync --locked --extra dev --python 3.11`), use the same shell variables
+as above:
+
+```bash
+uv run --locked --no-sync python -m deepxtb.native_doctor \
+  --kind cpu --header "$header" --json
+uv run --locked --no-sync pytest \
+  tests/test_backend.py::test_cpu_zero_model_reproduces_same_library_baseline \
+  --require-native -q -rP
+```
+
+The doctor verifies the shared library, expected C ABI and header/library
+identities. The pytest command separately requires real SCC. Its two energy
+paths must converge and agree within `1e-10 Hartree` absolute for neutral
+singlet H₂ at 1.4 bohr, nonperiodic GFN2-xTB at zero electronic temperature,
+CPU FP64 with one native thread, and a radial model with native-shell spectrum
+features and zero parameters. The SCC iteration cap is 250, with charge
+tolerance `1e-8` and energy tolerance `1e-10 Hartree`. The test prints the
+two total energies and their difference.
+
+To obtain a raw energy for comparison with a corrected calculation, use
+`bridge.baseline_energy(structure)` on the same CPU `NativeSCCBridge`. It
+returns a scalar in Hartree with the correction disabled and with the same
+GFN2/SCC settings as the bridge. It raises on invalid or unconverged SCC.
+This entry point requires zero electronic temperature and returns energy
+only. Native CUDA, force or parameter derivatives, and chemical accuracy
+are outside this reference check.
