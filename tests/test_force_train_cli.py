@@ -23,7 +23,11 @@ from deepxtb import (
 
 class FakeForceSCC(FakeSCC):
     def __init__(self, bundle, objective, **kwargs):
-        super().__init__(bundle, **kwargs)
+        # Native ragged SCC evaluates each real structure before padding only
+        # the returned forces. Padding the MLP inputs changes its GEMM shape
+        # and tests unrelated floating-point cancellation in the FD stencil.
+        self.force_padding = kwargs.pop("padding", 0)
+        super().__init__(bundle, padding=0, **kwargs)
         self.objective = objective
 
     def self_consistent_torch(self, structure, *, request_forces=False, **kwargs):
@@ -78,11 +82,13 @@ class FakeForceSCC(FakeSCC):
         forces = atom_mask = None
         if request_forces:
             max_atoms = (
-                max(len(item.atomic_numbers) for item in structures) + self.padding
+                max(len(item.atomic_numbers) for item in structures)
+                + self.force_padding
             )
             forces = torch.stack([
                 torch.nn.functional.pad(
-                    result.forces, (0, 0, 0, max_atoms - len(item.atomic_numbers))
+                    result.forces, (0, 0, 0, max_atoms - len(item.atomic_numbers)),
+                    value=123.0,
                 ) for item, result in zip(structures, results, strict=True)
             ])
             atom_mask = torch.stack([
