@@ -711,9 +711,13 @@ class NativeSCCBridge(SCCBridge):
         status = self._library.xtbloom_context_create(
             ctypes.byref(options), ctypes.byref(context)
         )
-        self._check_status(status, f"creating xTBloom context (backend={options.backend})")
+        self._check_status(
+            status, f"creating xTBloom context (backend={options.backend})"
+        )
         if not context:
-            raise RuntimeError("xTBloom returned a null context after successful creation")
+            raise RuntimeError(
+                "xTBloom returned a null context after successful creation"
+            )
         return context
 
     def _check_status(self, status: int, operation: str) -> None:
@@ -1332,10 +1336,14 @@ class NativeSCCBridge(SCCBridge):
 
         if self._context is None:
             raise RuntimeError("NativeSCCBridge is closed")
-        baseline_cpu = self.native_backend == "cuda-host-staged" and not callback_enabled
+        baseline_cpu = (
+            self.native_backend == "cuda-host-staged" and not callback_enabled
+        )
         context = self._baseline_context if baseline_cpu else self._context
         if context is None:
-            raise RuntimeError("host-staged same-library CPU baseline context unavailable")
+            raise RuntimeError(
+                "host-staged same-library CPU baseline context unavailable"
+            )
         if callback_enabled:
             self._check_active_ao_devices(self.model, self.native_backend)
 
