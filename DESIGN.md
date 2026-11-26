@@ -195,15 +195,17 @@ graph 保留期间会先复制 native callback 的密度缓冲区；ragged batch
 会报错而不会退化成冻结密度近似。驻定参数梯度 surrogate 不具有完整状态导数，
 不能直接作为该伴随目标；当前严格参数梯度契约限定于零电子温度。
 
-如果 bridge 使用 `force_mode="native"`，`self_consistent_torch` 会直接保留
-callback force phase 的 geometry/projection 导数图，并以
+如果 CPU bridge 使用 `force_mode="native"`，`self_consistent_torch` 保留
+native 解析前向力，并以完整校正 SCC 能量中心差分图 `F_FD` 构造
 
 ```text
-F_surrogate = F_native + F_NN - stop_gradient(F_NN)
+F_surrogate = F_native + F_FD - stop_gradient(F_FD)
 ```
 
-构造解析力 surrogate。该路径不需要坐标位移，但依赖 geometry builder 和 native
-AO/projection overlap derivative 都可用；中心差分仍保留为独立校验路径。
+反向参数梯度。它依赖 geometry builder 和 native AO/projection overlap derivative
+提供正确前向力，训练仍需要 `6 * natom` 次位移 SCC。固定密度 `F_NN` 图缺少
+自洽响应，不能作为完整力损失的参数导数。默认 `finite_difference` 模式前向和
+反向都使用 `F_FD`；不做位移的解析推理与训练求导是不同的能力。
 
 `self_consistent_torch_batch`/`scc_train_batch_step` 支持 ragged 体系集合：native
 调用逐体系进行，能量图在一次 optimizer step 中合并，力结果按 `max_atoms` 补齐
