@@ -315,7 +315,14 @@ def test_nonexecution_modes_cannot_report_pass(
     if source == "environment":
         monkeypatch.setenv("PYTEST_ADDOPTS", option)
     else:
+        import shlex
+
         Path("pytest.ini").write_text(f"[pytest]\naddopts = {option}\n")
+        # rootdir does not select an ini file; the external library argument
+        # can otherwise make pytest's initial config search miss this project.
+        monkeypatch.setenv("PYTEST_ADDOPTS", shlex.join([
+            "-c", str(Path("pytest.ini").resolve()),
+        ]))
     output = tmp_path / "nonexecution"
     assert native_repro.main(_args(real_pytest_checkout, output)) == 1
     report = json.loads((output / "report.json").read_text())
