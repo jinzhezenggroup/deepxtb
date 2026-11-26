@@ -187,6 +187,22 @@ def test_fake_cli_multiple_epochs_and_reload(tmp_path, monkeypatch):
     assert history["test_partition_used_for_training_or_selection"] is False
 
 
+def test_saved_resolved_configuration_replays_without_original_config(tmp_path):
+    config = _setup(tmp_path / "input")
+    first, _ = _run(config, tmp_path / "original")
+    resolved = tmp_path / "original" / "resolved_config.json"
+    assert isinstance(json.loads(resolved.read_text())["splits"], dict)
+    config.unlink()
+    replay, _ = _run(resolved, tmp_path / "replay")
+    assert replay["first_update_model_sha256"] == first["first_update_model_sha256"]
+    assert replay["bundle_sha256"] == first["bundle_sha256"]
+    payload = json.loads(resolved.read_text())
+    payload["splits"]["test"].append(payload["splits"]["train"][0])
+    resolved.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="duplicate split"):
+        _run(resolved, tmp_path / "invalid-replay")
+
+
 def test_validation_labels_do_not_change_offsets_or_first_update(tmp_path):
     first = _setup(tmp_path / "input1")
     second = _setup(tmp_path / "input2", validation_shift=1000.0)
