@@ -1727,6 +1727,8 @@ class NativeSCCBridge(SCCBridge):
                 "corrected_scc_solves": 0,
                 "baseline_scc_solves": int(captured),
                 "displaced_scc_solves": 0,
+                "force_displaced_scc_solves": 0,
+                "total_scc_solves": int(captured),
                 "force_forward_mode": None,
                 "parameter_gradient_mode": "explicit_fixed_uncorrected_density",
             },
