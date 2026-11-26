@@ -79,6 +79,59 @@ def test_xtbloom_public_adapter_maps_charge_spin_and_result(monkeypatch) -> None
 
 
 @pytest.mark.native_cpu
+def test_cpu_zero_model_reproduces_same_library_baseline(
+    native_cpu_library: Path,
+) -> None:
+    """Compare two strict SCC solves with and without a zero correction."""
+    structure = StructureInput(
+        np.array([1, 1]),
+        np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]),
+        charge=0.0,
+        multiplicity=1,
+    )
+    model = DeepXTBDPA4Model(19, 2, hidden_dim=8).double()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    bridge = NativeSCCBridge(
+        model,
+        library_path=native_cpu_library,
+        native_backend="cpu",
+        cpu_threads=1,
+        electronic_temperature=0.0,
+        max_scc_iterations=250,
+        charge_tolerance=1.0e-8,
+        energy_tolerance=1.0e-10,
+        projection_mode="native-shell",
+    )
+    try:
+        baseline = bridge.baseline_energy(structure)
+        corrected = bridge.self_consistent_torch(
+            structure,
+            correction_model=model,
+            backend=XTBloomBackend(sc_bridge=bridge),
+        )
+    finally:
+        bridge.close()
+
+    assert corrected.energy.dtype == torch.float64
+    assert corrected.metadata["native_callback"] is True
+    assert corrected.metadata["scc_converged"] is True
+    assert corrected.metadata["scc_backend"] == "cpu"
+    assert corrected.metadata["callback_metadata"]["nn_device"] == "cpu"
+    corrected_energy = corrected.energy.item()
+    print(
+        f"H2 GFN2-xTB CPU FP64, Q=0, M=1, R=1.4 bohr, T=0 K, "
+        f"strict SCC: baseline={baseline:.16g} Hartree, "
+        f"callback={corrected_energy:.16g} Hartree, "
+        f"delta={corrected_energy - baseline:.3g} Hartree, "
+        f"callback iterations={corrected.metadata['scc_iterations']}"
+    )
+    assert corrected.base_energy == pytest.approx(baseline, rel=0.0, abs=1.0e-10)
+    assert corrected_energy == pytest.approx(baseline, rel=0.0, abs=1.0e-10)
+
+
+@pytest.mark.native_cpu
 def test_native_scc_bridge_runs_unrestricted_callback(
     native_cpu_library: Path,
 ) -> None:
@@ -1109,6 +1162,13 @@ def test_diagnostic_singlepoint_exposes_finite_unconverged_state() -> None:
     assert result.metadata["scc_validation"] == "diagnostic-only"
     assert result.metadata["scc_valid"] is False
     assert "scc_converged=False" in result.metadata["scc_validation_error"]
+
+
+def test_baseline_energy_rejects_unconverged_scc() -> None:
+    bridge = _fake_native_bridge(_FakeNativeLibrary(2, converged=0, iterations=12))
+
+    with pytest.raises(SCCValidationError, match="baseline SCC solve.*scc_converged"):
+        bridge.baseline_energy(_validation_test_structure())
 
 
 def test_public_singlepoint_rejects_unconverged_result(monkeypatch) -> None:

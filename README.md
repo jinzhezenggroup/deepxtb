@@ -268,21 +268,8 @@ The doctor is a preflight check. A usable symbol set does not by itself count
 as native SCC or numerical validation; those checks still require the pinned
 published xTBloom build and the requested runtime.
 
-隔离 xTBloom callback 的本地 smoke test（不会修改原始 `../xtbloom`）可这样构建：
-
-```bash
-cmake -S $XTBLOOM_DEEPXTB_ROOT \
-  -B $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared \
-  -DBUILD_SHARED_LIBS=ON \
-  -DXTBLOOM_ENABLE_CUDA=OFF \
-  -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
-  -DXTBLOOM_BUILD_TESTS=OFF \
-  -DXTBLOOM_BUILD_EXTERNAL_ENERGY_SMOKE=ON \
-  -DXTBLOOM_CPU_LINALG_LIBRARY=$XTBLOOM_CPU_LINALG_LIBRARY
-cmake --build $XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared -j2
-$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_callback_smoke
-$XTBLOOM_DEEPXTB_ROOT/build-deepxtb-shared/xtbloom_external_energy_projection_basis_smoke
-```
+从干净检出构建 CPU 依赖，并验证同库的 GFN2-xTB 零修正能量，见
+[CPU reference build and acceptance](docs/native-cpu-reference.md)。
 
 本地检查：
 
@@ -427,6 +414,10 @@ metadata, per-frame metadata, and per-frame source-unit mappings are validated
 before any NPZ file is written, so an invalid manifest cannot leave a partial
 dataset behind.
 
+The [frozen SPICE monomer subset](reference_sets/spice_des_monomers_v1/README.md)
+provides real total energies and forces with fixed molecule groups for training,
+validation, and test. The offline importer generates a DATA01 manifest from the
+versioned, checksum-verified source records.
 
 ## Smooth charge-spin reference
 
