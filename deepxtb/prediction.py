@@ -202,8 +202,8 @@ def load_calibration(
         frames=frames, dataset=dataset, splits=splits,
         provenance={
             **identity, "split_sha256": canonical_hash(splits),
-            "scc_settings": dict(getattr(config, "scc_settings")),
-            "library_identity": dict(getattr(config, "library_identity")),
+            "scc_settings": dict(config.scc_settings),
+            "library_identity": dict(config.library_identity),
         },
     )
     result["artifact_sha256"] = file_hash(path)
