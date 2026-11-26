@@ -35,6 +35,19 @@ def file_hash(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def structure_hash(frame: ReferenceFrame) -> str:
+    """Bind a frame ID to its ordered atoms, bohr geometry and electronic state."""
+
+    return canonical_hash(
+        {
+            "atomic_numbers": frame.atomic_numbers.tolist(),
+            "positions_bohr": frame.positions.tolist(),
+            "charge": frame.charge,
+            "multiplicity": frame.multiplicity,
+        }
+    )
+
+
 def dataset_identity(manifest: str | Path) -> dict[str, str]:
     """Cover both manifest bytes and every referenced numeric array file."""
 
@@ -95,26 +108,19 @@ def select_frames(
     return [by_id[frame_id] for frame_id in normalized[partition]], normalized
 
 
-def load_calibration(
-    path: str | Path | None,
+def validate_calibration(
+    payload: object,
     *,
-    dataset: ReferenceDataset,
     frames: Sequence[ReferenceFrame],
-    config: object,
-    identity: Mapping[str, str],
-    splits: Mapping[str, Sequence[str]] | None,
+    provenance: Mapping[str, Any],
+    dataset: ReferenceDataset | None = None,
+    splits: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    """Validate a separately persisted initial train-only offset table."""
+    """Validate initial offsets before prediction and offline evaluation."""
 
-    if path is None:
-        return {
-            "fitted": False,
-            "offsets_hartree": {},
-            "reason": "no calibration supplied",
-        }
-    result = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(result, dict) or type(result.get("fitted")) is not bool:
+    if not isinstance(payload, dict) or type(payload.get("fitted")) is not bool:
         raise ValueError("initial calibration requires a boolean fitted flag")
+    result = dict(payload)
     offsets = result.get("offsets_hartree")
     if not isinstance(offsets, dict):
         raise ValueError("initial calibration requires offsets_hartree")
@@ -131,35 +137,75 @@ def load_calibration(
             raise ValueError("calibration offsets must be finite numeric values")
     if not result["fitted"] and offsets:
         raise ValueError("unfitted calibration must have an empty offset table")
-    known = {frame.frame_id: frame for frame in dataset}
+    if not result["fitted"]:
+        return result
     ids = result.get("training_frame_ids")
     if not isinstance(ids, list) or not ids or any(not isinstance(i, str) for i in ids):
         raise ValueError("calibration requires training_frame_ids")
-    if len(set(ids)) != len(ids) or any(i not in known for i in ids):
-        raise ValueError("calibration training IDs are duplicate or unknown")
-    training_groups = {known[i].group_id for i in ids}
-    if training_groups & {frame.group_id for frame in frames}:
+    if len(set(ids)) != len(ids):
+        raise ValueError("calibration training IDs are duplicate")
+    groups = result.get("training_group_ids")
+    if (
+        not isinstance(groups, list) or not groups
+        or any(not isinstance(group, str) for group in groups)
+        or len(set(groups)) != len(groups)
+    ):
+        raise ValueError("calibration requires unique training_group_ids")
+    if set(ids) & {frame.frame_id for frame in frames}:
+        raise ValueError("calibration training IDs overlap evaluation IDs")
+    if set(groups) & {frame.group_id for frame in frames}:
         raise ValueError(
             "calibration training groups overlap requested prediction groups"
         )
-    if splits is None or set(ids) != set(splits["train"]):
-        raise ValueError(
-            "calibrated evaluation requires the exact frozen training split"
-        )
-    for key, value in identity.items():
-        if result.get(key) != value:
-            raise ValueError(f"calibration {key} does not match the dataset")
-    if result.get("split_sha256") != canonical_hash(splits):
-        raise ValueError("calibration split_sha256 does not match frozen splits")
-    for key in ("scc_settings", "library_identity"):
-        if result.get(key) != dict(getattr(config, key)):
-            raise ValueError(f"calibration {key} differs from inference bundle")
-    if result["fitted"]:
-        requested_elements = {
-            str(int(z)) for frame in frames for z in frame.atomic_numbers
+    for key in (
+        "manifest_sha256", "dataset_sha256", "split_sha256",
+        "scc_settings", "library_identity",
+    ):
+        if key not in provenance or result.get(key) != provenance[key]:
+            raise ValueError(f"calibration {key} differs from prediction provenance")
+    if dataset is not None:
+        known = {frame.frame_id: frame for frame in dataset}
+        if any(frame_id not in known for frame_id in ids):
+            raise ValueError("calibration training IDs are unknown")
+        if set(groups) != {known[frame_id].group_id for frame_id in ids}:
+            raise ValueError("calibration training groups do not match training IDs")
+        if splits is None or set(ids) != set(splits["train"]):
+            raise ValueError("calibration requires the exact frozen training split")
+        if result["split_sha256"] != canonical_hash(splits):
+            raise ValueError("calibration split_sha256 differs from frozen splits")
+    requested_elements = {
+        str(int(z)) for frame in frames for z in frame.atomic_numbers
+    }
+    if not requested_elements <= set(offsets):
+        raise ValueError("initial offset table is missing a requested element")
+    return result
+
+
+def load_calibration(
+    path: str | Path | None,
+    *,
+    dataset: ReferenceDataset,
+    frames: Sequence[ReferenceFrame],
+    config: object,
+    identity: Mapping[str, str],
+    splits: Mapping[str, Sequence[str]] | None,
+) -> dict[str, Any]:
+    """Read and validate a separately persisted train-only offset table."""
+
+    if path is None:
+        return {
+            "fitted": False, "offsets_hartree": {},
+            "reason": "no calibration supplied",
         }
-        if not requested_elements <= set(offsets):
-            raise ValueError("initial offset table is missing a requested element")
+    result = validate_calibration(
+        json.loads(Path(path).read_text(encoding="utf-8")),
+        frames=frames, dataset=dataset, splits=splits,
+        provenance={
+            **identity, "split_sha256": canonical_hash(splits),
+            "scc_settings": dict(getattr(config, "scc_settings")),
+            "library_identity": dict(getattr(config, "library_identity")),
+        },
+    )
     result["artifact_sha256"] = file_hash(path)
     return result
 
@@ -306,6 +352,7 @@ def predict_frames(
                 "format": FORMAT,
                 "schema_version": VERSION,
                 "frame_id": frame.frame_id,
+                "structure_sha256": structure_hash(frame),
                 "group_id": frame.group_id,
                 "natom": len(frame.atomic_numbers),
                 "charge": frame.charge,
@@ -440,6 +487,8 @@ def evaluate_predictions(
     records: Sequence[Mapping[str, Any]],
     *,
     expected_provenance: Mapping[str, Any] | None = None,
+    dataset: ReferenceDataset | None = None,
+    splits: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Recompute errors offline against every externally expected frame ID."""
 
@@ -458,6 +507,8 @@ def evaluate_predictions(
         if record.get("format") != FORMAT or record.get("schema_version") != VERSION:
             raise ValueError("unsupported prediction record format/version")
         frame = expected[frame_id]
+        if record.get("structure_sha256") != structure_hash(frame):
+            raise ValueError(f"prediction geometry identity mismatch for {frame_id}")
         if record.get("group_id") != frame.group_id or record.get("natom") != len(
             frame.atomic_numbers
         ):
@@ -479,6 +530,10 @@ def evaluate_predictions(
         current = record.get("provenance")
         if not isinstance(current, dict):
             raise ValueError("predictions require provenance")
+        validate_calibration(
+            record.get("calibration"), frames=frames, provenance=current,
+            dataset=dataset, splits=splits,
+        )
         if set(current.get("expected_frame_ids", [])) != set(expected):
             raise ValueError(
                 "prediction expected IDs differ from the requested evaluation"
@@ -550,29 +605,8 @@ def evaluate_predictions(
                 raise ValueError(
                     "failed prediction must retain its reason and no usable energy"
                 )
-        initial = record.get("calibration")
-        if not isinstance(initial, dict) or type(initial.get("fitted")) is not bool:
-            raise ValueError("prediction must retain the initial calibration table")
-        offsets = initial.get("offsets_hartree")
-        if not isinstance(offsets, dict):
-            raise ValueError("prediction calibration requires offsets_hartree")
-        for key, value in offsets.items():
-            if (
-                not isinstance(key, str)
-                or not key.isdecimal()
-                or not 1 <= int(key) <= 118
-                or str(int(key)) != key
-                or isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-            ):
-                raise ValueError("invalid initial calibration offset table")
-        if not initial["fitted"] and offsets:
-            raise ValueError("unfitted calibration must have an empty offset table")
-        if initial["fitted"] and not {str(int(z)) for z in frame.atomic_numbers} <= set(
-            offsets
-        ):
-            raise ValueError("initial calibration is missing a requested element")
+        initial = record["calibration"]
+        offsets = initial["offsets_hartree"]
         if routes["calibrated"]["status"] == "success":
             if routes["raw"]["status"] != "success":
                 raise ValueError(

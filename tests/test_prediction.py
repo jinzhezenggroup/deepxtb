@@ -95,6 +95,11 @@ def _bundle():
 
 
 def _records(frames, bridge=None):
+    calibration_provenance = {
+        "manifest_sha256": "manifest", "dataset_sha256": "dataset",
+        "split_sha256": "split", "library_identity": {"version": "fixture"},
+        "scc_settings": {"electronic_temperature": 0.0},
+    }
     return predict_frames(
         _bundle(),
         frames,
@@ -102,8 +107,14 @@ def _records(frames, bridge=None):
         provenance={
             "expected_frame_ids": [f.frame_id for f in frames],
             "model_sha256": "model",
+            **calibration_provenance,
         },
-        calibration={"fitted": True, "offsets_hartree": {"1": -0.025}},
+        calibration={
+            "fitted": True, "offsets_hartree": {"1": -0.025},
+            "training_frame_ids": ["training-only"],
+            "training_group_ids": ["training-only"],
+            **calibration_provenance,
+        },
     )
 
 
@@ -152,6 +163,20 @@ def test_partial_coverage_and_different_failures_are_explicit():
         empty["routes"]["learned"]["conditional_metrics"]["total_energy_rmse"] is None
     )
     assert empty["routes"]["learned"]["coverage"] == 0
+
+
+def test_swapping_ids_within_one_molecule_group_rejects_wrong_geometries():
+    frames = [
+        _frame("one", group="same-molecule", distance=1.3, energy=-1.0),
+        _frame("two", group="same-molecule", distance=1.6, energy=-0.9),
+    ]
+    records = _records(frames)
+    assert evaluate_predictions(frames, records)["complete_coverage"]
+    records[0]["frame_id"], records[1]["frame_id"] = (
+        records[1]["frame_id"], records[0]["frame_id"],
+    )
+    with pytest.raises(ValueError, match="geometry identity"):
+        evaluate_predictions(frames, records)
 
 
 @pytest.mark.parametrize(
@@ -256,6 +281,7 @@ def test_initial_calibration_verifies_training_provenance(tmp_path):
         "fitted": True,
         "offsets_hartree": {"1": -0.1},
         "training_frame_ids": ["train"],
+        "training_group_ids": ["train"],
         **identity,
         "split_sha256": canonical_hash(splits),
         "scc_settings": config.scc_settings,
@@ -303,6 +329,49 @@ def test_dataset_identity_covers_npz_bytes(tmp_path):
     after = dataset_identity(manifest)
     assert before["manifest_sha256"] == after["manifest_sha256"]
     assert before["dataset_sha256"] != after["dataset_sha256"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "training_id", "training_group", "dataset_sha256", "manifest_sha256",
+    "split_sha256", "library_identity", "scc_settings",
+])
+def test_offline_calibration_provenance_mutations_fail(mutation):
+    frames = [_frame("test", group="test-group")]
+    records = _records(frames)
+    initial = records[0]["calibration"]
+    if mutation == "training_id":
+        initial["training_frame_ids"] = ["test"]
+    elif mutation == "training_group":
+        initial["training_group_ids"] = ["test-group"]
+    else:
+        initial[mutation] = "changed"
+    with pytest.raises(ValueError, match="calibration"):
+        evaluate_predictions(frames, records)
+
+
+@pytest.mark.parametrize("mutation", ["validation_ids", "wrong_groups"])
+def test_offline_calibration_checks_exact_training_split(mutation):
+    frames = [_frame("train"), _frame("validation"), _frame("test")]
+    dataset = ReferenceDataset(tuple(frames))
+    splits = {
+        "train": ["train"], "validation": ["validation"], "test": ["test"],
+    }
+    records = _records([frames[2]])
+    initial = records[0]["calibration"]
+    initial["training_frame_ids"] = ["train"]
+    initial["training_group_ids"] = ["train"]
+    initial["split_sha256"] = canonical_hash(splits)
+    records[0]["provenance"]["split_sha256"] = canonical_hash(splits)
+    assert evaluate_predictions(
+        [frames[2]], records, dataset=dataset, splits=splits,
+    )["complete_coverage"]
+    if mutation == "validation_ids":
+        initial["training_frame_ids"] = ["validation"]
+        initial["training_group_ids"] = ["validation"]
+    else:
+        initial["training_group_ids"] = ["other-group"]
+    with pytest.raises(ValueError, match="calibration"):
+        evaluate_predictions([frames[2]], records, dataset=dataset, splits=splits)
 
 
 def test_prediction_closes_bridge_and_cli_offline_recomputes(tmp_path, monkeypatch):

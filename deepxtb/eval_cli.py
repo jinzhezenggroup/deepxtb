@@ -34,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     report = evaluate_predictions(
         frames,
         read_predictions(args.predictions),
+        dataset=dataset,
+        splits=resolved,
         expected_provenance={
             **dataset_identity(args.manifest),
             "partition": args.partition,
