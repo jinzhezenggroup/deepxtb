@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -117,8 +118,7 @@ def _factory(config_path, instances, *, inject=None, execution_seen=None):
 
             def invalid_loss(*args, **kwargs):
                 result = original(*args, **kwargs)
-                result.forces = result.forces * float("inf")
-                return result
+                return replace(result, forces=result.forces * float("inf"))
 
             bridge.self_consistent_torch_batch = invalid_loss
         return bridge
