@@ -1,4 +1,4 @@
-"""Saved radial CPU bundle energy prediction: python -m deepxtb.predict_cli."""
+"""Saved radial model prediction with CPU SCC: python -m deepxtb.predict_cli."""
 
 from __future__ import annotations
 
@@ -28,6 +28,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--calibration", help="initial_calibration.json from energy training"
     )
+    parser.add_argument(
+        "--nn-device", default="cpu",
+        help="explicit NN device: cpu (default), cuda, or cuda:N; no fallback",
+    )
+    parser.add_argument(
+        "--forces", action="store_true", help="request strict total forces"
+    )
+    parser.add_argument(
+        "--force-mode", choices=("native", "finite_difference"), default="native",
+        help="force forward mode; both retain complete-SCC parameter stencils",
+    )
+    parser.add_argument("--finite-difference-step", type=float, default=1e-4)
     args = parser.parse_args(argv)
     splits = None if args.splits is None else json.loads(Path(args.splits).read_text())
     records = run_prediction(
@@ -38,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
         partition=args.partition,
         splits=splits,
         calibration_path=args.calibration,
+        nn_device=args.nn_device,
+        request_forces=args.forces,
+        force_mode=args.force_mode,
+        finite_difference_step=args.finite_difference_step,
     )
     failed = sum(
         record["predictions"][r]["status"] != "success"

@@ -134,14 +134,15 @@ the clean final run. No numerical tolerance was relaxed. Raw logs, XML,
 individual numerical rows, run identities and selected artifacts are retained
 on n4 and in a second local evidence copy; private native binaries are excluded.
 
-## Remaining scope
+## Boundary of the recorded A/B slice
 
-The `best`/`last` safe bundles are CPU inference artifacts exported from separate
-CPU copies. The live model and optimizer remain on CUDA. GPU bundle
-reconstruction, prediction, held-out artifact workflow, force-only and mixed
-energy/force GPU training remain #116 Slice C. GPU force training fails before
-native dispatch until its derivatives are validated. Existing CPU force
-references retain their own evidence and solve-count contract.
+At the recorded A/B commit, `best`/`last` were CPU inference artifacts exported
+from separate CPU copies, with the live model and optimizer on CUDA. GPU
+reconstruction, prediction, held-out workflow and force objectives remained
+Slice C; GPU forces were rejected before dispatch. The current
+[Slice C force/artifact contract](gpu-force-artifact-validation.md) adds those
+bounded capabilities with separate evidence. Existing CPU force references
+retain their own evidence and solve-count contract.
 
 Native CUDA SCC/device evaluator certification, FP32/mixed precision,
 full DPA4/SeZM, periodic/finite-temperature systems, scalable analytic mixed

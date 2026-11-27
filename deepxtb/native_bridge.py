@@ -1651,13 +1651,17 @@ class NativeSCCBridge(SCCBridge):
                 diagnostic_only=True,
             )
 
-    def baseline_singlepoint(self, structure: StructureInput) -> BackendResult:
-        """Return the uncorrected CPU energy and strict SCC diagnostics.
+    def baseline_singlepoint(
+        self, structure: StructureInput, *, request_forces: bool = False,
+    ) -> BackendResult:
+        """Return uncorrected CPU energy, optional forces, and SCC diagnostics.
 
         The bridge uses its own loaded library, context and SCC settings, with
         the correction callback disabled. Failed or unconverged SCC raises
         ``SCCValidationError``. Geometry is in bohr, as for corrected SCC.
         """
+        if type(request_forces) is not bool:
+            raise ValueError("request_forces must be a boolean")
         if self.native_backend != "cpu" or self.electronic_temperature != 0.0:
             raise ValueError("baseline requires zero-temperature CPU SCC")
         if not isinstance(structure, StructureInput):
@@ -1667,8 +1671,17 @@ class NativeSCCBridge(SCCBridge):
                 "baseline SCC solve",
                 structure,
                 callback_enabled=False,
-                request_forces=False,
+                request_forces=request_forces,
             )
+        baseline.metadata.update({
+            "corrected_scc_solves": 0,
+            "baseline_scc_solves": 1,
+            "force_displaced_scc_solves": 0,
+            "total_scc_solves": 1,
+            "force_forward_mode": "native" if request_forces else "none",
+            "force_parameter_gradient_mode": "none",
+            "force_finite_difference_step": None,
+        })
         return baseline
 
     def baseline_energy(self, structure: StructureInput) -> float:
@@ -2140,15 +2153,6 @@ class NativeSCCBridge(SCCBridge):
             )
         self._check_backend(backend, training=True)
         self._check_active_ao_devices(self.model, self.native_backend)
-        if (
-            request_forces
-            and self.model.descriptor_config.uses_active_ao_counts
-            and next(self.model.parameters()).device.type == "cuda"
-        ):
-            raise ValueError(
-                "CUDA smooth V2 force training is unsupported until its "
-                "force-loss parameter derivatives are validated (issue #116 Slice C)"
-            )
         if self.native_backend == "cuda-device":
             if self.device_training:
                 if request_forces:

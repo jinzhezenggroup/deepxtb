@@ -1,4 +1,4 @@
-"""Offline energy evaluation: python -m deepxtb.eval_cli (no native solve)."""
+"""Offline energy/optional force evaluation: python -m deepxtb.eval_cli."""
 
 from __future__ import annotations
 

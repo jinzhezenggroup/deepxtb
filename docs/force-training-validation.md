@@ -6,7 +6,7 @@ training/validation force labels before constructing a bridge, averages force
 error over real Cartesian atom components, and selects best by the explicitly
 weighted validation objective. Energy-only configurations retain their cheap
 path. See the [example config](../examples/spice_force_cpu.json) and the
-[training instructions](../README.md#configuration-driven-cpu-energy-training).
+[training instructions](../README.md#configuration-driven-energy-training).
 
 ## Recorded checks, 2026-11-26
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -30,7 +31,7 @@ from deepxtb.reference_data import (
 )
 
 
-def _frame(name, *, group=None, energy=-1.0, distance=1.4):
+def _frame(name, *, group=None, energy=-1.0, distance=1.4, forces=None):
     return ReferenceFrame.from_arrays(
         frame_id=name,
         group_id=name if group is None else group,
@@ -41,11 +42,22 @@ def _frame(name, *, group=None, energy=-1.0, distance=1.4):
         position_unit="bohr",
         energy=energy,
         energy_unit="hartree",
+        forces=forces,
+        force_unit="hartree/bohr" if forces is not None else None,
+        force_convention="force" if forces is not None else None,
         electronic_temperature=0.0,
         method="reference",
         source="fixture",
         source_version="1",
     )
+
+
+def _descriptor_metadata():
+    return {
+        "mode": "smooth_trace", "descriptor_id": "pdm-smooth-trace-v2",
+        "projection_id": "native-shell-active-ao-v2", "scale": 4.0,
+        "charge_orders": [1, 2, 3, 4], "spin_orders": [1, 2, 3, 4],
+    }
 
 
 def _metadata():
@@ -58,6 +70,14 @@ def _metadata():
         "energy_kind": "internal_energy",
         "energy_unit": "hartree",
         "electronic_temperature": 0.0,
+        "nn_device": "cpu",
+        "model_dtype": "torch.float64",
+        "scc_backend": "cpu",
+        "native_precision": "float64",
+        "native_callback": True,
+        "representation": _descriptor_metadata(),
+        "projection_mode": "native-shell",
+        "callback_metadata": {"descriptor": {"shell_sizes": [1]}},
     }
 
 
@@ -68,20 +88,51 @@ class FakeBridge:
         self.diagnostic = diagnostic
         self.closed = False
 
-    def baseline_singlepoint(self, structure):
+    def baseline_singlepoint(self, structure, *, request_forces=False):
         if self.fail_raw:
             raise SCCValidationError("raw did not converge", iterations=1)
-        return SimpleNamespace(energy=-0.8, metadata=_metadata())
+        metadata = {
+            **_metadata(), "native_callback": False,
+            "corrected_scc_solves": 0, "baseline_scc_solves": 1,
+            "force_displaced_scc_solves": 0, "total_scc_solves": 1,
+        }
+        return SimpleNamespace(
+            energy=-0.8, metadata=metadata,
+            forces=np.zeros_like(structure.positions) if request_forces else None,
+        )
 
     def self_consistent_torch(self, structure, **kwargs):
         assert torch.is_grad_enabled()
-        assert kwargs["request_forces"] is False
+        requested = kwargs["request_forces"]
         if self.fail_learned:
             raise SCCValidationError("learned did not converge", iterations=2)
         metadata = _metadata()
+        displaced = 6 * len(structure.atomic_numbers) if requested else 0
+        metadata.update({
+            "corrected_scc_solves": 1 + displaced,
+            "baseline_scc_solves": 1,
+            "force_displaced_scc_solves": displaced,
+            "total_scc_solves": 2 + displaced,
+            "strict_nn_forces": requested,
+            "force_forward_mode": (
+                getattr(self, "force_mode", "native") if requested else "none"
+            ),
+            "force_parameter_gradient_mode": (
+                "finite_difference_total_scc" if requested else "none"
+            ),
+            "force_finite_difference_step": (
+                getattr(self, "finite_difference_step", 1e-4) if requested else None
+            ),
+        })
         if self.diagnostic:
             metadata["scc_validation"] = "diagnostic-only"
-        return SimpleNamespace(energy=torch.tensor(-0.95), metadata=metadata)
+        return SimpleNamespace(
+            energy=torch.tensor(-0.95, dtype=torch.float64), metadata=metadata,
+            forces=(
+                torch.full(structure.positions.shape, -0.1, dtype=torch.float64)
+                if requested else None
+            ),
+        )
 
     def close(self):
         self.closed = True
@@ -89,7 +140,7 @@ class FakeBridge:
 
 def _bundle():
     return SimpleNamespace(
-        model=object(),
+        model=torch.nn.Linear(1, 1).double(),
         config=SimpleNamespace(scc_settings={"electronic_temperature": 0.0}),
     )
 
@@ -384,8 +435,12 @@ def test_prediction_closes_bridge_and_cli_offline_recomputes(tmp_path, monkeypat
         scc_settings={"electronic_temperature": 0.0},
         supported_atomic_numbers=(1,),
         library_identity={"version": "fake"},
-        descriptor_id="fake",
-        projection_id="fake",
+        descriptor_id="pdm-smooth-trace-v2",
+        projection_id="native-shell-active-ao-v2",
+        descriptor_config=SimpleNamespace(to_dict=_descriptor_metadata),
+        native_backend="cpu",
+        descriptor_parameters={}, projection_parameters={"shell_sizes": [1]},
+        n_radial=1, cutoff=5.0,
     )
     fake.validate_structure = lambda value: None
     monkeypatch.setattr(
@@ -434,6 +489,310 @@ def test_prediction_closes_bridge_and_cli_offline_recomputes(tmp_path, monkeypat
     actual = json.loads(report.read_text())
     assert actual["routes"]["learned"]["conditional_metrics"]["count"] == 1
     assert actual["complete_coverage"] is True
+
+
+def _runtime_predictions(
+    tmp_path, monkeypatch, *, request_forces=True, bridge=None, **kwargs
+):
+    import deepxtb.prediction as module
+
+    frames = [
+        _frame("labeled", forces=np.full((2, 3), -0.2)),
+        _frame("unlabeled", energy=None),
+    ]
+    manifest = save_reference_dataset(frames, tmp_path / "dataset")
+    fake = _bundle()
+    fake.config = SimpleNamespace(
+        scc_settings={"electronic_temperature": 0.0}, native_backend="cpu",
+        library_identity={"version": "fake"}, descriptor_id="pdm-smooth-trace-v2",
+        projection_id="native-shell-active-ao-v2", descriptor_parameters={},
+        descriptor_config=SimpleNamespace(to_dict=_descriptor_metadata),
+        projection_parameters={"shell_sizes": [1]}, n_radial=1, cutoff=5.0,
+    )
+    fake.validate_structure = lambda value: None
+    fake.validate_force_contract = lambda: None
+    monkeypatch.setattr(module, "load_radial_inference_bundle", lambda *a, **k: fake)
+    bundle_path = tmp_path / "bundle"
+    bundle_path.mkdir()
+    (bundle_path / "metadata.json").write_text("{}")
+    (bundle_path / "weights.npz").write_bytes(b"weights")
+    library = tmp_path / "library.so"
+    library.write_bytes(b"fake; not loaded")
+    bridge = FakeBridge() if bridge is None else bridge
+
+    def factory(**options):
+        bridge.force_mode = options.get("force_mode", "native")
+        bridge.finite_difference_step = options.get("finite_difference_step", 1e-4)
+        return bridge
+
+    records = run_prediction(
+        bundle_path=bundle_path, manifest=manifest, library_path=library,
+        output=tmp_path / "predictions.jsonl", bridge_factory=factory,
+        request_forces=request_forces, **kwargs,
+    )
+    return frames, records, bridge
+
+
+@pytest.mark.parametrize("force_mode", ["native", "finite_difference"])
+def test_explicit_runtime_force_coverage_and_duplicated_baseline_cost(
+    tmp_path, monkeypatch, force_mode
+):
+    frames, records, bridge = _runtime_predictions(
+        tmp_path, monkeypatch, force_mode=force_mode, finite_difference_step=2e-4,
+    )
+    assert bridge.closed
+    assert records[0]["schema_version"] == 2
+    for record in records:
+        provenance = record["provenance"]
+        assert provenance["execution"]["nn_device"] == "cpu"
+        assert provenance["execution"]["actual_nn_device"] == "cpu"
+        assert provenance["execution"]["actual_scc_backend"] == "cpu"
+        assert provenance["execution"]["nn_precision"] == "float64"
+        assert provenance["force_request"]["forward_mode"] == force_mode
+        routes = record["predictions"]
+        assert routes["raw"]["execution"]["nn_device"] is None
+        assert routes["raw"]["execution"]["native_callback"] is False
+        assert routes["learned"]["execution"]["nn_device"] == "cpu"
+        assert routes["calibrated"]["forces"] == routes["raw"]["forces"]
+        assert routes["raw"]["work"]["total_scc_solves"] == 1
+        assert routes["calibrated"]["work"]["total_scc_solves"] == 0
+        assert routes["learned"]["work"]["total_scc_solves"] == 14
+        assert record["work"]["total_scc_solves"] == 15
+    report = evaluate_predictions(frames, records)
+    assert report["force_evaluation"]["requested"] is True
+    assert report["force_evaluation"]["labeled_count"] == 1
+    assert report["work"]["total_scc_solves"] == 30
+    raw = report["routes"]["raw"]["forces"]["conditional_metrics"]
+    assert raw["force_mae"] == pytest.approx(0.2)
+    metrics = report["routes"]["learned"]["forces"]["conditional_metrics"]
+    assert metrics["force_mae"] == pytest.approx(0.1)
+    assert metrics["component_count"] == 6
+    assert metrics["frame_count"] == 1
+
+
+def test_energy_and_historical_records_have_no_force_metrics(tmp_path, monkeypatch):
+    frames, records, _ = _runtime_predictions(
+        tmp_path, monkeypatch, request_forces=False
+    )
+    assert records[0]["schema_version"] == 2
+    assert records[0]["work"]["total_scc_solves"] == 3
+    for items in (records, _records(frames)):
+        report = evaluate_predictions(frames, items)
+        assert report["force_evaluation"]["requested"] is False
+        assert all("forces" not in route for route in report["routes"].values())
+
+
+def test_historical_v1_needs_no_new_runtime_counts_or_representation_fields():
+    frames = [_frame("legacy")]
+    records = _records(frames)
+    for route in records[0]["predictions"].values():
+        for key in (
+            "corrected_scc_solves", "baseline_scc_solves",
+            "force_displaced_scc_solves", "total_scc_solves",
+            "representation", "projection_mode", "callback_metadata",
+        ):
+            route["metadata"].pop(key, None)
+    assert records[0]["schema_version"] == 1
+    assert evaluate_predictions(frames, records)["complete_coverage"] is True
+
+
+@pytest.mark.parametrize("mutation", [
+    "execution_missing", "force_request_missing", "execution_hash", "force_hash",
+    "requested_actual", "metadata_device", "metadata_precision", "metadata_mode",
+    "metadata_count", "route_count", "overall_count", "forces_missing", "forces_shape",
+    "forces_bool", "forces_mixed_bool", "forces_text", "forces_complex",
+    "forces_nan", "calibrated_force",
+    "representation_hash", "model_hash", "settings_hash", "version_downgrade",
+])
+def test_v2_runtime_and_force_records_fail_closed(tmp_path, monkeypatch, mutation):
+    frames, records, _ = _runtime_predictions(tmp_path, monkeypatch)
+    record = records[0]
+    provenance = record["provenance"]
+    learned = record["predictions"]["learned"]
+    if mutation == "execution_missing":
+        provenance.pop("execution")
+    elif mutation == "force_request_missing":
+        provenance.pop("force_request")
+    elif mutation == "execution_hash":
+        provenance["execution_sha256"] = "changed"
+    elif mutation == "force_hash":
+        provenance["force_request_sha256"] = "changed"
+    elif mutation == "requested_actual":
+        provenance["execution"]["actual_nn_device"] = "cuda:0"
+        provenance["execution_sha256"] = canonical_hash(provenance["execution"])
+    elif mutation.startswith("metadata_"):
+        key, value = {
+            "metadata_device": ("nn_device", "cuda:0"),
+            "metadata_precision": ("native_precision", "float32"),
+            "metadata_mode": ("force_forward_mode", "frozen_density"),
+            "metadata_count": ("total_scc_solves", 2),
+        }[mutation]
+        learned["metadata"][key] = value
+    elif mutation == "route_count":
+        learned["work"]["total_scc_solves"] = 2
+    elif mutation == "overall_count":
+        record["work"]["total_scc_solves"] = 14
+    elif mutation.startswith("forces_"):
+        learned["forces"] = {
+            "forces_missing": None, "forces_shape": [[0.0, 0.0, 0.0]],
+            "forces_bool": [[True] * 3] * 2, "forces_text": [["0.0"] * 3] * 2,
+            "forces_mixed_bool": [[True, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "forces_complex": [[0j] * 3] * 2, "forces_nan": [[float("nan")] * 3] * 2,
+        }[mutation]
+    elif mutation == "calibrated_force":
+        record["predictions"]["calibrated"]["forces"] = [[0.1] * 3] * 2
+    elif mutation == "version_downgrade":
+        record["schema_version"] = 1
+    else:
+        provenance[{
+            "representation_hash": "representation_sha256",
+            "model_hash": "model_sha256", "settings_hash": "settings_sha256",
+        }[mutation]] = "changed"
+    with pytest.raises(ValueError):
+        evaluate_predictions(frames, records)
+
+
+def test_requested_forces_fail_route_when_backend_omits_them(tmp_path, monkeypatch):
+    class MissingForces(FakeBridge):
+        def self_consistent_torch(self, structure, **kwargs):
+            result = super().self_consistent_torch(structure, **kwargs)
+            result.forces = None
+            return result
+
+    frames, records, _ = _runtime_predictions(
+        tmp_path, monkeypatch, bridge=MissingForces()
+    )
+    assert all(
+        record["predictions"]["learned"]["status"] == "failed" for record in records
+    )
+    report = evaluate_predictions(frames, records)
+    assert report["complete_coverage"] is False
+    assert report["work"]["total_scc_solves"] is None
+    assert report["routes"]["learned"]["forces"]["coverage"] == 0
+    assert report["routes"]["learned"]["forces"]["conditional_metrics"][
+        "force_mae"
+    ] is None
+
+
+def test_requested_gpu_cannot_accept_cpu_reconstruction(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="differs from the requested device"):
+        _runtime_predictions(tmp_path, monkeypatch, nn_device="cuda")
+    assert not (tmp_path / "predictions.jsonl").exists()
+
+
+@pytest.mark.parametrize("change", ["dtype", "device", "not_tensor"])
+def test_learned_force_tensors_retain_nn_placement_and_precision(
+    tmp_path, monkeypatch, change
+):
+    class MisplacedForces(FakeBridge):
+        def self_consistent_torch(self, structure, **kwargs):
+            result = super().self_consistent_torch(structure, **kwargs)
+            if change == "dtype":
+                result.forces = result.forces.float()
+            elif change == "device":
+                result.forces = result.forces.to(device="meta")
+            else:
+                result.forces = result.forces.numpy()
+            return result
+
+    frames, records, _ = _runtime_predictions(
+        tmp_path, monkeypatch, bridge=MisplacedForces()
+    )
+    for record in records:
+        learned = record["predictions"]["learned"]
+        assert learned["status"] == "failed"
+        assert "forces left the requested NN device/precision" in learned[
+            "failure_reason"
+        ]
+        assert learned["forces"] is None
+    assert evaluate_predictions(frames, records)["complete_coverage"] is False
+
+
+@pytest.mark.parametrize("key", [
+    "corrected_scc_solves", "baseline_scc_solves", "force_displaced_scc_solves",
+    "total_scc_solves",
+])
+@pytest.mark.parametrize("change", ["missing", "wrong", "boolean"])
+def test_v2_baseline_counts_require_native_evidence(
+    tmp_path, monkeypatch, key, change
+):
+    class InvalidBaselineCount(FakeBridge):
+        def baseline_singlepoint(self, structure, **kwargs):
+            result = super().baseline_singlepoint(structure, **kwargs)
+            if change == "missing":
+                result.metadata.pop(key)
+            else:
+                result.metadata[key] = True if change == "boolean" else 99
+            return result
+
+    frames, records, _ = _runtime_predictions(
+        tmp_path, monkeypatch, bridge=InvalidBaselineCount()
+    )
+    for record in records:
+        assert record["predictions"]["raw"]["status"] == "failed"
+        assert record["predictions"]["calibrated"]["status"] == "failed"
+        assert record["predictions"]["learned"]["status"] == "success"
+    assert evaluate_predictions(frames, records)["complete_coverage"] is False
+
+
+def _tamper_native_representation(metadata, mutation):
+    if mutation == "missing":
+        metadata.pop("representation")
+    elif mutation == "malformed":
+        metadata["representation"] = []
+    elif mutation == "projection_mode":
+        metadata["projection_mode"] = "deeptab"
+    elif mutation == "shell_sizes":
+        metadata["callback_metadata"]["descriptor"]["shell_sizes"] = [2]
+    elif mutation == "callback_missing":
+        metadata.pop("callback_metadata")
+    else:
+        metadata["representation"][mutation] = {
+            "descriptor_id": "pdm-spectrum-v1", "projection_id": "native-shell-v1",
+            "scale": 8.0, "charge_orders": [1, 3], "spin_orders": [2, 4],
+        }[mutation]
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "malformed", "descriptor_id", "projection_id", "scale",
+    "charge_orders", "spin_orders", "projection_mode", "shell_sizes",
+    "callback_missing",
+])
+def test_native_representation_must_match_declared_bundle(
+    tmp_path, monkeypatch, mutation
+):
+    class WrongRepresentation(FakeBridge):
+        def self_consistent_torch(self, structure, **kwargs):
+            result = super().self_consistent_torch(structure, **kwargs)
+            _tamper_native_representation(result.metadata, mutation)
+            return result
+
+    frames, records, _ = _runtime_predictions(
+        tmp_path, monkeypatch, bridge=WrongRepresentation()
+    )
+    assert all(
+        record["predictions"]["learned"]["status"] == "failed" for record in records
+    )
+    assert evaluate_predictions(frames, records)["complete_coverage"] is False
+
+
+@pytest.mark.parametrize("mutation", [
+    "raw_count", "missing", "malformed", "scale", "charge_orders", "spin_orders",
+    "descriptor_id", "projection_id", "projection_mode", "shell_sizes",
+    "callback_missing",
+])
+def test_offline_v2_checks_native_baseline_and_representation_evidence(
+    tmp_path, monkeypatch, mutation
+):
+    frames, records, _ = _runtime_predictions(tmp_path, monkeypatch)
+    if mutation == "raw_count":
+        records[0]["predictions"]["raw"]["metadata"]["total_scc_solves"] = 100
+    else:
+        _tamper_native_representation(
+            records[0]["predictions"]["learned"]["metadata"], mutation
+        )
+    with pytest.raises(ValueError):
+        evaluate_predictions(frames, records)
 
 
 @pytest.mark.native_cpu

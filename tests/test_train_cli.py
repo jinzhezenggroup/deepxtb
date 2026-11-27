@@ -13,6 +13,7 @@ from deepxtb import (
     ChargeSpinCondition,
     DifferentiableSCCBatchResult,
     DifferentiableSCCResult,
+    NativeSCCBridge,
     ReferenceFrame,
     SCCValidationError,
     load_radial_inference_bundle,
@@ -22,6 +23,20 @@ from deepxtb import (
 
 IDENTITY = {"name": "fake-test-library", "version": "1", "library_sha256": "a" * 64}
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "spice_energy_cpu.json"
+
+
+@pytest.mark.parametrize("request_forces", [None, 0, 1, "true", []])
+def test_baseline_force_request_requires_boolean_before_native(
+    request_forces, monkeypatch,
+):
+    bridge = NativeSCCBridge.__new__(NativeSCCBridge)
+    called = []
+    monkeypatch.setattr(
+        bridge, "_compute_native_checked", lambda *args, **kwargs: called.append(True),
+    )
+    with pytest.raises(ValueError, match="request_forces must be a boolean"):
+        bridge.baseline_singlepoint(None, request_forces=request_forces)
+    assert not called
 
 
 class FakeSCC:
@@ -358,7 +373,9 @@ def test_unavailable_cuda_index_fails_before_native(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("energy_weight", [0.0, 1.0])
-def test_gpu_force_objectives_fail_before_cuda_or_native(tmp_path, energy_weight):
+def test_gpu_force_objectives_require_cuda_before_native(
+    tmp_path, energy_weight, monkeypatch,
+):
     config_path = _setup(tmp_path / "input")
     payload = json.loads(config_path.read_text())
     payload["format"] = "deepxtb.scc_training"
@@ -370,7 +387,8 @@ def test_gpu_force_objectives_fail_before_cuda_or_native(tmp_path, energy_weight
         "finite_difference_step": 1e-4,
     }
     config_path.write_text(json.dumps(payload))
-    with pytest.raises(ValueError, match="GPU force training is unsupported"):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="CUDA is unavailable"):
         train_cli.run_training(
             config_path, library_path="unused", output=tmp_path / "run"
         )

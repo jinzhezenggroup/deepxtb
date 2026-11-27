@@ -1,11 +1,12 @@
-"""Safe, explicitly scoped inference bundles for the radial CPU path.
+"""Safe, explicitly scoped radial inference bundles with CPU native SCC.
 
 The legacy :meth:`deepxtb.model.DeepXTBDPA4Model.save` checkpoint uses
 ``torch.save`` and is intentionally kept as a training checkpoint.  This
-module provides a separate inference format for the first supported radial
-CPU path: JSON describes the model and physical configuration, while NPZ
+module provides a separate inference format for the supported radial path:
+JSON describes the model and physical configuration, while NPZ
 stores only numeric tensors.  No pickle, callable, dynamic import, or native
-pointer is accepted by the loader.
+pointer is accepted by the loader. The historical format name refers to CPU
+SCC; NN placement is selected explicitly at load time and is never serialized.
 """
 
 from __future__ import annotations
@@ -65,6 +66,58 @@ _MODEL_INIT_KEYS = frozenset(
         "fit_element_constants",
     }
 )
+
+
+def _resolve_device(device: str | torch.device) -> torch.device:
+    """Resolve placement; only cpu:0 is accepted as an indexed CPU alias."""
+
+    if not isinstance(device, (str, torch.device)):
+        raise ValueError("device must be cpu, cuda, or cuda:N")
+    try:
+        requested = torch.device(device)
+    except (TypeError, RuntimeError, ValueError) as exc:
+        raise ValueError("device must be cpu, cuda, or cuda:N") from exc
+    if requested.type == "cpu":
+        if requested.index not in (None, 0):
+            raise ValueError("unsupported CPU NN device index; use cpu or cpu:0")
+        return torch.device("cpu")
+    if requested.type != "cuda":
+        raise ValueError("device must be cpu, cuda, or cuda:N")
+    if not torch.cuda.is_available():
+        raise ValueError("CUDA NN device requested, but CUDA is unavailable")
+    index = torch.cuda.current_device() if requested.index is None else requested.index
+    if index < 0 or index >= torch.cuda.device_count():
+        raise ValueError(f"CUDA NN device index {index} is unavailable")
+    return torch.device("cuda", index)
+
+
+def _validate_smooth_native_contract(
+    model: DeepXTBDPA4Model,
+    config: RadialInferenceConfig,
+    *,
+    capability: str,
+) -> None:
+    """Bound CUDA energy and optional force deployment to the validated domain."""
+
+    if next(model.parameters()).dtype != torch.float64:
+        raise ValueError(f"{capability} requires FP64 model tensors")
+    if (
+        config.descriptor_id != "pdm-smooth-trace-v2"
+        or config.projection_id != "native-shell-active-ao-v2"
+    ):
+        raise ValueError(f"{capability} requires smooth V2 / active-AO V2")
+    if (
+        not set(config.supported_atomic_numbers) <= {1, 6, 7, 8}
+        or config.supported_states != ((0, 1),)
+    ):
+        raise ValueError(f"{capability} supports only HCNO neutral-singlet models")
+    if config.native_backend != "cpu" or len(config.projection_shell_sizes) != 1:
+        raise ValueError(f"{capability} requires CPU SCC and one native shell matrix")
+    if (
+        config.scc_settings["electronic_temperature"] != 0.0
+        or config.scc_settings["energy_kind"] != "internal_energy"
+    ):
+        raise ValueError(f"{capability} requires zero-temperature internal_energy")
 
 
 def _finite_float(value: object, *, name: str) -> float:
@@ -437,10 +490,59 @@ class RadialInferenceConfig:
 
 @dataclass(frozen=True)
 class RadialInferenceBundle:
-    """Loaded radial model plus its explicit CPU inference configuration."""
+    """Loaded radial model plus its explicit CPU SCC configuration."""
 
     model: DeepXTBDPA4Model
     config: RadialInferenceConfig
+
+    @property
+    def nn_device(self) -> torch.device:
+        """Return the actual model device, including its resolved CUDA index."""
+
+        return next(self.model.parameters()).device
+
+    def _validate_runtime_contract(self) -> None:
+        """Reject incompatible placement or a model changed after loading."""
+
+        parameter = next(self.model.parameters())
+        tensors = (*self.model.parameters(), *self.model.buffers())
+        if parameter.device.type not in {"cpu", "cuda"} or any(
+            value.device != parameter.device for value in tensors
+        ):
+            raise ValueError("bundle model tensors must share one CPU or CUDA device")
+        if parameter.dtype not in (torch.float32, torch.float64) or any(
+            value.is_floating_point() and value.dtype != parameter.dtype
+            for value in tensors
+        ):
+            raise ValueError("bundle model tensors must share one FP32 or FP64 dtype")
+        if (
+            self.model.descriptor_config.to_dict()
+            != self.config.descriptor_config.to_dict()
+        ):
+            raise ValueError("model descriptor configuration differs from the bundle")
+        if self.model.geometry_dim != radial_feature_dim(self.config.n_radial):
+            raise ValueError("model geometry width differs from the radial bundle")
+        if self.model.electronic_dim != self.config.electronic_dim:
+            raise ValueError(
+                "model electronic width differs from the bundle projection"
+            )
+        if parameter.device.type == "cuda":
+            _validate_smooth_native_contract(
+                self.model, self.config, capability="CUDA NN inference",
+            )
+
+    def validate_force_contract(self) -> None:
+        """Preflight the bounded force contract without loading a native library.
+
+        Optional forces use FP64 smooth V2 / active-AO V2, H/C/N/O neutral
+        singlets, and zero-temperature CPU SCC on either supported NN device.
+        Legacy and FP32 bundles retain their energy-only capability.
+        """
+
+        self._validate_runtime_contract()
+        _validate_smooth_native_contract(
+            self.model, self.config, capability="bundle force inference",
+        )
 
     def make_bridge(
         self, *, library_path: str | Path,
@@ -457,6 +559,7 @@ class RadialInferenceBundle:
 
         from .native_bridge import NativeSCCBridge
 
+        self._validate_runtime_contract()
         expected_hash = self.config.library_identity.get("library_sha256")
         if expected_hash is None:
             raise ValueError(
@@ -471,13 +574,6 @@ class RadialInferenceBundle:
             raise ValueError(
                 "native SCC reconstruction requires one native-shell matrix"
             )
-        if (
-            self.model.descriptor_config.to_dict()
-            != self.config.descriptor_config.to_dict()
-        ):
-            raise ValueError("model descriptor configuration differs from the bundle")
-        if next(self.model.parameters()).device.type != "cpu":
-            raise ValueError("radial CPU bundles require model parameters on CPU")
         settings = dict(self.config.scc_settings)
         settings.pop("method")  # Validated GFN2-xTB; no alternate native method.
         return NativeSCCBridge(
@@ -511,28 +607,38 @@ class RadialInferenceBundle:
             )
 
     def self_consistent(
-        self, structure, *, library_path: str | Path, request_forces: bool = False
+        self, structure, *, library_path: str | Path, request_forces: bool = False,
+        force_mode: str = "native", finite_difference_step: float = 1.0e-4,
     ):
         """Evaluate the saved zero-temperature SCC model with fresh native state.
 
         Energy-only inference uses the verified first-parameter surrogate's
         numerical value. Its graph is not a general state derivative. Forces
-        require the separately validated force deployment contract.
+        require the FP64 smooth V2 deployment contract. Both explicit forward
+        force modes retain the complete-SCC finite-difference parameter graph
+        and its additional ``6 * natom`` corrected solves.
         """
+
+        if type(request_forces) is not bool:
+            raise ValueError("request_forces must be a boolean")
 
         from .backend import XTBloomBackend
 
         self.validate_structure(structure)
         if request_forces:
-            raise ValueError("this inference bundle currently supports energy-only SCC")
-        bridge = self.make_bridge(library_path=library_path)
+            self.validate_force_contract()
+        bridge = self.make_bridge(
+            library_path=library_path, force_mode=force_mode,
+            finite_difference_step=finite_difference_step,
+        )
         try:
             # Inference still differentiates E_NN with respect to density to
             # construct the SCC potential, even without optimizer updates.
             with torch.enable_grad():
                 return bridge.self_consistent_torch(
                     structure, correction_model=self.model,
-                    backend=XTBloomBackend(sc_bridge=bridge), request_forces=False,
+                    backend=XTBloomBackend(sc_bridge=bridge),
+                    request_forces=request_forces,
                 )
         finally:
             bridge.close()
@@ -761,8 +867,8 @@ def _model_metadata(
     """Convert model state into JSON metadata and numeric NPZ arrays."""
 
     parameter = next(model.parameters())
-    if parameter.device.type != "cpu":
-        raise ValueError("radial CPU bundles require model parameters on CPU")
+    if parameter.device.type not in {"cpu", "cuda"}:
+        raise ValueError("radial inference bundles require CPU or CUDA model tensors")
     if parameter.dtype not in (torch.float32, torch.float64):
         raise ValueError("only float32 and float64 model dtypes are supported")
     init_args: dict[str, object] = {
@@ -816,7 +922,11 @@ def save_radial_inference_bundle(
     *,
     config: RadialInferenceConfig,
 ) -> None:
-    """Save a safe JSON+NPZ bundle for the supported radial CPU path."""
+    """Save portable JSON+NPZ state without moving or changing the live model.
+
+    CUDA weights are copied individually to CPU numeric storage. Runtime NN
+    placement is never stored; the native backend remains CPU SCC.
+    """
 
     if not isinstance(model, DeepXTBDPA4Model):
         raise TypeError("model must be a DeepXTBDPA4Model")
@@ -841,6 +951,7 @@ def save_radial_inference_bundle(
     if model.max_atomic_number < max(config.supported_atomic_numbers):
         raise ValueError("model max_atomic_number is smaller than the bundle domain")
 
+    RadialInferenceBundle(model, config)._validate_runtime_contract()
     model_metadata, arrays = _model_metadata(model)
     target = Path(path)
     if target.exists() and not target.is_dir():
@@ -1002,11 +1113,15 @@ def load_radial_inference_bundle(
     device: str | torch.device = "cpu",
     dtype: torch.dtype | None = None,
 ) -> RadialInferenceBundle:
-    """Load and validate a JSON+NPZ radial CPU bundle."""
+    """Load portable radial weights onto an explicitly selected NN device.
 
-    requested_device = torch.device(device)
-    if requested_device.type != "cpu":
-        raise ValueError("radial CPU bundles support only device='cpu'")
+    CPU FP32/FP64 and legacy spectrum loading retain their existing contract.
+    ``cpu:0`` is accepted as an alias for ``cpu``; other CPU indices are invalid.
+    CUDA requires FP64 smooth V2 / active-AO V2 and the bounded zero-temperature
+    HCNO neutral-singlet domain. Missing CUDA never falls back to CPU.
+    """
+
+    requested_device = _resolve_device(device)
     if dtype is not None and dtype not in (torch.float32, torch.float64):
         raise ValueError("dtype must be torch.float32, torch.float64, or None")
     target = Path(path)
@@ -1051,7 +1166,14 @@ def load_radial_inference_bundle(
     model = _load_model(metadata["model"], arrays, config=config)
     if dtype is not None:
         model = model.to(dtype=dtype)
-    return RadialInferenceBundle(model=model, config=config)
+    if requested_device.type == "cuda":
+        _validate_smooth_native_contract(
+            model, config, capability="CUDA NN inference",
+        )
+        model = model.to(device=requested_device)
+    bundle = RadialInferenceBundle(model=model, config=config)
+    bundle._validate_runtime_contract()
+    return bundle
 
 
 __all__ = [
