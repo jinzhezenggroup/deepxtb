@@ -235,7 +235,10 @@ Load with `load_radial_inference_bundle` and use `correction_from_density`
 matching `descriptor_id` for smooth precomputed features).
 It rejects unknown representations, malformed tensor names/shapes/dtypes,
 object arrays, unsupported charge/multiplicity states, non-finite runtime
-inputs, path-only library identities, and CUDA devices.
+inputs, path-only library identities, and unsupported device configurations.
+Explicit `device="cuda"` reconstruction requires FP64 smooth V2 / active-AO V2,
+H/C/N/O neutral singlets, zero temperature and CPU SCC. Runtime NN placement
+is separate from the saved SCC backend and portable numeric storage.
 
 For real zero-temperature CPU SCC, record `library_identity.library_sha256`
 from `inspect_native_library` alongside the library name/version and optional
@@ -251,15 +254,18 @@ result = bundle.self_consistent(structure, library_path=library)
 print(result.energy.item(), result.metadata["scc_converged"])
 ```
 
-This entry point computes energy only. Reuse a `make_bridge` result and close
+This entry point computes energy by default. Optional `request_forces=True`
+requires the FP64 smooth V2 force contract and explicit `force_mode` and
+`finite_difference_step`. Reuse a `make_bridge` result and close
 it explicitly for repeated calculations. The bundle's `validate_structure`
 checks the declared element/state domain before native dispatch. It preserves
 the stationary parameter-gradient surrogate's limitations; no general state
 or higher derivative follows from reloading an energy model.
 
-This bundle is a CPU FP32/FP64 inference format for radial native-shell models.
+This bundle is a CPU SCC format for radial native-shell models, with CPU
+FP32/FP64 energy loading and the explicit CUDA FP64 NN route above.
 Bundle reconstruction excludes `deeptab-108-v1`, callables, native pointers,
-external DPA4/SeZR geometry, and CUDA deployment. The legacy
+external DPA4/SeZR geometry, and native CUDA SCC deployment. The legacy
 `DeepXTBDPA4Model.save` format is a training checkpoint.
 ### Structure/reference manifests
 
@@ -344,8 +350,9 @@ build the layout separately for each member.
 The original `native-shell-v1` / `pdm-smooth-trace-v1` keeps its uniform-width
 normalization and rejects mixed AO counts and storage padding in native SCC.
 The V2 bridge requires CPU SCC, with CPU model tensors or an FP64 CUDA NN for
-the energy-training route described below. GPU force training is rejected
-pending separate derivative acceptance. The CUDA device evaluator rejects
+the training route described below. GPU force training retains the CPU reference's
+complete-SCC difference parameter derivative and explicit solve costs.
+The CUDA device evaluator rejects
 either smooth descriptor. This experimental reference does
 not establish analytic force training, full DPA4, or native CUDA SCC capability.
 
@@ -401,8 +408,13 @@ comparisons reported separately when route failure sets differ. Unlabeled
 frames contribute to coverage and have no error metrics. Output files refuse
 overwrite.
 
-This interface is energy-only. Force prediction, DPA4, CUDA deployment and
-broad accuracy or novelty claims remain outside its validated scope. The small
+Prediction is energy-only by default. `--nn-device cuda` explicitly selects the
+CUDA FP64 NN with CPU SCC. Optional `--forces`, `--force-mode` and
+`--finite-difference-step` record force work and enable offline force metrics.
+V2 records bind requested/actual devices, representation, precision and counts;
+historical V1 energy records remain readable. Raw/calibrated forces share the
+same uncorrected baseline. See [GPU force and artifact validation](docs/gpu-force-artifact-validation.md).
+DPA4, native CUDA SCC and broad accuracy or novelty claims remain outside scope. The small
 SPICE held-out split is a pipeline check; negative outcomes are retained.
 
 ## Configuration-driven energy training
@@ -463,12 +475,13 @@ The training loop checks the device of active gradients before each update.
 
 GPU energy training uses the same radial/smooth V2 active-AO representation,
 not the native CUDA device evaluator. Its bounded domain is H/C/N/O neutral
-singlets. The safe `best`/`last` bundles remain CPU inference artifacts, exported
-from separate CPU copies of the GPU-trained weights. GPU bundle reconstruction,
-GPU prediction and energy/force or force-only GPU training remain under
-[issue #116](https://github.com/jinzhezenggroup/deepxtb/issues/116), Slice C.
-See [GPU energy validation](docs/gpu-energy-validation.md) for required gates,
-numerical tolerances, evidence and remaining limits.
+singlets. Safe `best`/`last` bundles use independent CPU copies for portable
+storage and explicit CPU or CUDA NN reconstruction. Optional energy/force and
+force-only GPU objectives, reload and prediction use the
+[Slice C contract](docs/gpu-force-artifact-validation.md). Both forward force
+modes retain full-SCC finite-difference parameter backpropagation.
+[GPU energy validation](docs/gpu-energy-validation.md) preserves the preceding
+A/B gates and evidence; no analytic mixed response follows from these interfaces.
 
 To repeat a run with the same data and frozen splits, pass its saved
 `resolved_config.json` to the same command with a new output directory. The

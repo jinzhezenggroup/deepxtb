@@ -114,7 +114,7 @@ def test_radial_bundle_round_trip_preserves_energy_and_potential(tmp_path) -> No
     assert bundle.model.element_constants[1].item() == pytest.approx(0.125)
 
 
-def test_radial_bundle_rejects_unknown_representation_and_cuda(tmp_path) -> None:
+def test_radial_bundle_rejects_unknown_representation(tmp_path) -> None:
     _, path = _save(tmp_path)
     metadata_path = path / "metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -122,10 +122,6 @@ def test_radial_bundle_rejects_unknown_representation_and_cuda(tmp_path) -> None
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     with pytest.raises(ValueError, match="unsupported descriptor_id"):
         load_radial_inference_bundle(path)
-
-    _, path = _save(tmp_path / "cuda")
-    with pytest.raises(ValueError, match="device='cpu'"):
-        load_radial_inference_bundle(path, device="cuda")
 
 
 def test_radial_bundle_rejects_object_arrays_and_bad_shapes(tmp_path) -> None:

@@ -333,29 +333,6 @@ def test_gpu_energy_updates_and_failure_gates(
                 torch.testing.assert_close(
                     current_states[parameter_id][name], value, atol=0, rtol=0,
                 )
-        # Force acceptance belongs to Slice C. Both forward modes must fail
-        # before any callback/native solve, including force-only objectives.
-        native_calls = []
-        monkeypatch.setattr(
-            bridge, "_compute_native_checked",
-            lambda *args, **kwargs: native_calls.append(1),
-        )
-        for force_mode in ("native", "finite_difference"):
-            bridge.force_mode = force_mode
-            with pytest.raises(ValueError, match="CUDA smooth V2 force training"):
-                bridge.self_consistent_torch(
-                    structures[0], correction_model=model,
-                    backend=XTBloomBackend(sc_bridge=bridge), request_forces=True,
-                )
-            # The ragged entry preserves member context by wrapping this
-            # direct-entry ValueError in its existing RuntimeError contract.
-            with pytest.raises(RuntimeError, match="CUDA smooth V2 force training"):
-                scc_train_batch_step(
-                    model, bridge, structures, initial, optimizer,
-                    target_forces=[np.zeros((2, 3)), np.zeros((3, 3))],
-                    energy_weight=0.0, force_weight=1.0,
-                )
-        assert not native_calls and not step_calls
         monkeypatch.setattr(optimizer, "step", original_step)
     finally:
         for handle in handles:

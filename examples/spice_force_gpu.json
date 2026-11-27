@@ -1,0 +1,57 @@
+{
+  "format": "deepxtb.scc_training",
+  "version": 1,
+  "execution": {"nn_device": "cuda", "scc_backend": "cpu"},
+  "manifest": "../outputs/spice-force-v1/manifest.json",
+  "splits": "manifest",
+  "inference": {
+    "n_radial": 16,
+    "cutoff": 8.0,
+    "descriptor_id": "pdm-smooth-trace-v2",
+    "descriptor_parameters": {
+      "scale": 4.0,
+      "charge_orders": [1, 2, 3, 4],
+      "spin_orders": [1, 2, 3, 4]
+    },
+    "projection_id": "native-shell-active-ao-v2",
+    "projection_parameters": {"shell_sizes": [4]},
+    "coordinate_unit": "bohr",
+    "energy_unit": "hartree",
+    "supported_atomic_numbers": [1, 6, 7, 8],
+    "supported_states": [[0, 1]],
+    "scc_settings": {
+      "method": "GFN2-xTB",
+      "cpu_threads": 1,
+      "electronic_temperature": 0.0,
+      "electronic_temperature_unit": "kelvin",
+      "energy_kind": "internal_energy",
+      "max_scc_iterations": 500,
+      "charge_tolerance": 1e-8,
+      "energy_tolerance": 1e-10
+    },
+    "native_backend": "cpu"
+  },
+  "head": {
+    "hidden_dim": 8,
+    "output_scale": 0.01,
+    "fit_element_constants": true
+  },
+  "optimization": {
+    "seed": 20261126,
+    "epochs": 1,
+    "batch_size": 2,
+    "learning_rate": 0.0001,
+    "shuffle": true
+  },
+  "calibration": {
+    "enabled": true,
+    "rank_deficient_policy": "error"
+  },
+  "objective": {
+    "energy_weight": 1.0,
+    "force_weight": 0.1,
+    "force_mode": "finite_difference",
+    "force_parameter_gradient_mode": "finite_difference_total_scc",
+    "finite_difference_step": 0.0001
+  }
+}

@@ -1,4 +1,4 @@
-"""Configuration-driven GPU NN / CPU SCC energy training and CPU references.
+"""Configuration-driven GPU NN / CPU SCC training and CPU references.
 
 Run ``python -m deepxtb.train_cli --help``. This bounded reference command
 uses the existing checked serial-ragged training step and safe radial bundle;
@@ -115,7 +115,7 @@ def _path(value: object, parent: Path, name: str) -> Path:
     return (parent / value).resolve()
 
 
-def _execution(value: object, *, force_active: bool) -> tuple[torch.device, dict]:
+def _execution(value: object) -> tuple[torch.device, dict]:
     """Resolve an explicit NN route; never turn an unavailable GPU into CPU.
 
     Recorded actual fields are observational: replay resolves the request again
@@ -140,11 +140,6 @@ def _execution(value: object, *, force_active: bool) -> tuple[torch.device, dict
         raise ValueError("execution.nn_device must be cpu, cuda, or cuda:N")
     if value["scc_backend"] != "cpu":
         raise ValueError("training execution.scc_backend currently requires cpu")
-    if device.type == "cuda" and force_active:
-        raise ValueError(
-            "GPU force training is unsupported pending issue #116 Slice C; "
-            "use an energy-only GPU objective or the explicit CPU reference"
-        )
     if device.type == "cuda":
         if not torch.cuda.is_available():
             raise ValueError("CUDA NN training requested but CUDA is unavailable")
@@ -343,6 +338,14 @@ class _ObservedBatchBridge:
             or result.energies.dtype != parameter.dtype
         ):
             raise ValueError("SCC energy batch left the NN training device/precision")
+        if self.objective["force_weight"] > 0 and (
+            result.forces is None
+            or result.forces.device != parameter.device
+            or result.forces.dtype != parameter.dtype
+            or result.atom_mask is None
+            or result.atom_mask.device != parameter.device
+        ):
+            raise ValueError("SCC force batch left the NN training device/precision")
         if len(result.metadata) != len(self.frames):
             raise ValueError("SCC batch returned incomplete member metadata")
         for frame, metadata in zip(self.frames, result.metadata, strict=True):
@@ -399,6 +402,14 @@ def _validation(
             if force_active:
                 if result.forces is None:
                     raise ValueError(f"{frame.frame_id}: missing validation forces")
+                if (
+                    result.forces.device != parameter.device
+                    or result.forces.dtype != parameter.dtype
+                ):
+                    raise ValueError(
+                        f"{frame.frame_id}: validation forces left "
+                        "the NN device/precision"
+                    )
                 forces = result.forces.detach().cpu().numpy()
                 if (
                     forces.shape != frame.positions.shape
@@ -466,7 +477,6 @@ def run_training(
     force_active = objective["force_weight"] > 0
     device, execution = _execution(
         config.get("execution", {"nn_device": "cuda", "scc_backend": "cpu"}),
-        force_active=force_active,
     )
     head = _keys(config["head"], {
         "hidden_dim", "output_scale", "fit_element_constants",

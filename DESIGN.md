@@ -29,8 +29,11 @@ shell-major AO 顺序。公开的 `mode="sc"` 要求显式 `SCCBridge`。
 配置化能量训练将 NN 与 SCC 放置分别记录：正式路径使用 CUDA FP64 NN 和 CPU
 FP64 SCC，保留 radial/smooth V2 与 active-AO V2 的同一表示；显式 CPU NN 路径
 用于参考和诊断。GPU 能量导数与训练验收见[GPU 能量验证](docs/gpu-energy-validation.md)。
-GPU 力训练、GPU 制品重建和预测仍须完成 #116 Slice C，当前会拒绝 GPU 力目标。
-保存的 best/last 仍采用 CPU 安全推理格式，通过 GPU 权重的独立 CPU 副本导出。
+GPU 力训练、GPU 制品重建和预测由 [#116 Slice C](docs/gpu-force-artifact-validation.md)
+补齐：两种前向力模式均保留完整 SCC 差分参数反传，计算代价和执行设备分别记录。
+best/last 仍采用可移植安全格式，通过 GPU 权重的独立 CPU 副本导出；重载时
+显式选择 NN 设备，SCC 保持 CPU。旧谱描述符和 FP32 制品保留已有 CPU 能量
+契约，不由新增 GPU/力入口推断额外能力。
 
 ## 电荷和自旋约定
 
