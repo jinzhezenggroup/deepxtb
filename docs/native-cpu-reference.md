@@ -14,6 +14,12 @@ revision for reproducing its recorded checks. For new work, set `revision`
 to the published fork commit required by the task and run the same build
 and acceptance steps.
 
+For the caller-owned GFN2 SCC state v1 API, use fork commit
+[`3554cc064baed8f63b84e94d22e2c69010fa6376`](https://github.com/howhere7/xtbloom/tree/3554cc064baed8f63b84e94d22e2c69010fa6376).
+Its CPU FP64 native acceptance exercised default, replayed and perturbed
+starts for neutral singlet water at zero electronic temperature.
+[Fork API and acceptance](https://github.com/howhere7/xtbloom/pull/1)
+
 On a machine with GitHub access, make a bundle when the target cannot fetch
 the fork. Keep the revision reachable from a named fork branch, bundle the
 branch, and transfer it to the target with the source hash recorded.
