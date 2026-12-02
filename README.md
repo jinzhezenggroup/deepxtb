@@ -317,6 +317,28 @@ provides real total energies and forces with fixed molecule groups for training,
 validation, and test. The offline importer generates a DATA01 manifest from the
 versioned, checksum-verified source records.
 
+To freeze geometries for [learning SCC initial states][scc-initial-training],
+prepare a separate DATA01 cohort from the frozen SPICE manifest:
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-v1
+uv run --locked python -m deepxtb.scc_geometry outputs/spice-v1/manifest.json \
+  --output outputs/scc-geometries
+```
+
+The command accepts DATA01 datasets of neutral H/C/N/O singlets with explicit
+train, validation and test IDs in `metadata.splits`. Groups must identify whole
+molecules. The command rejects groups and identical ordered structure
+fingerprints that cross partitions. It preserves atom and split order, drops
+energy and force labels and free-form metadata, and records source hashes,
+per-frame structure hashes and counts per partition. The resulting manifest
+can be read with `load_reference_dataset`; iterate over its frames and call
+`frame.as_structure_input()` to obtain structures of their original sizes.
+Electronic-state label generation and GPU training depend on the public SCC
+initial-state contract.
+
+[scc-initial-training]: https://github.com/jinzhezenggroup/deepxtb/issues/122
+
 ## Smooth charge-spin reference
 
 The CPU reference path can use PDMDescriptorConfig in smooth_trace mode.
