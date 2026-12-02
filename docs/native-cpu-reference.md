@@ -19,16 +19,30 @@ the fork. Keep the revision reachable from a named fork branch, bundle the
 branch, and transfer it to the target with the source hash recorded.
 
 ```bash
-git -C "$fork_checkout" bundle create "$bundle" "refs/remotes/origin/$fork_branch"
+git -C "$fork_checkout" fetch origin --tags
+version_tag=$(git -C "$fork_checkout" describe --tags --match 'v*' --abbrev=0 \
+  "refs/remotes/origin/$fork_branch")
+git -C "$fork_checkout" bundle create "$bundle" \
+  "refs/remotes/origin/$fork_branch" "refs/tags/$version_tag"
 git -C "$fork_checkout" bundle list-heads "$bundle"
 rsync -anvi "$bundle" n4:"$remote_bundle"
 rsync -avi "$bundle" n4:"$remote_bundle"
 ```
 
-Set `remote_bundle` to the absolute path on n4. Clone from that bundle
-instead of cloning over HTTPS, then use the same detached checkout and SHA
-checks below. On n4, run CMake, compilation and tests through Slurm. DeepXTB
-loads the resulting shared library directly, so the xTBloom wheel is optional.
+Set `remote_bundle` to the absolute path on n4. Fetch the bundled branch and
+its version tag into an empty Git checkout, then check out the pinned SHA.
+The reachable release tag is required by xTBloom's CMake version resolver.
+On n4, run CMake, compilation and tests through Slurm. DeepXTB loads the
+resulting shared library directly.
+
+```bash
+git init "$src"
+git -C "$src" remote add origin https://github.com/howhere7/xtbloom.git
+git -C "$src" fetch "$remote_bundle" "refs/remotes/origin/$fork_branch" \
+  "refs/tags/$version_tag:refs/tags/$version_tag"
+git -C "$src" checkout --detach "$revision"
+test "$(git -C "$src" rev-parse HEAD)" = "$revision"
+```
 
 ## Build from a clean checkout
 
@@ -41,7 +55,7 @@ Use a new build directory outside the source and keep the provider available
 at runtime.
 
 Use a full Git clone so CMake can derive the version from the source history.
-The [GitHub source archive for the same commit](https://api.github.com/repos/jinzhezenggroup/xtbloom/tarball/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
+The [GitHub source archive for the same commit](https://api.github.com/repos/howhere7/xtbloom/tarball/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
 can also be used. Extract it into a new directory and verify the `node:`
 entry in its expanded `.git_archival.txt` matches the pinned revision
 before running the same build commands.
