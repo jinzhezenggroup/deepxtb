@@ -8,7 +8,7 @@ DeepXTB-SC-DPA4 的本地开发骨架。
 投影。CUDA host staging 与 CUDA device evaluator 是实验路径。后端、表示、
 力推理和训练导数的验证范围见[原生能力与证据](docs/native-capabilities.md)。
 
-在没有原生 xTBloom wheel 时，可用 `radial_geometry_features` 生成一个可微的
+在没有原生 xTBloom 共享库时，可用 `radial_geometry_features` 生成一个可微的
 径向参考几何表示，并用 `ToyBackend` 检查 calculator/电荷自旋接口；这两者只是
 开发夹具，不替代最终的 DPA4/SeZM 和 xTBloom SCC bridge。
 
@@ -177,7 +177,8 @@ CPU callback 路径中，`self_consistent_torch` 返回的 `state` 是最终密�
 leaf。保留能量图时，bridge 将 native density buffer 复制到自有存储，因此每个
 ragged batch 成员的快照可以跨越后续 native solve 和 `bridge.close()`。
 
-详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
+详细方案见 [DESIGN.md](DESIGN.md)。原生依赖从
+[howhere7/xtbloom](https://github.com/howhere7/xtbloom) 的固定提交构建。
 
 设置与所选后端兼容的 shared library：
 

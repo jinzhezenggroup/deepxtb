@@ -6,6 +6,30 @@ calculation from the same CPU shared library. It uses the published
 and the C ABI v1 in `include/xtbloom/xtbloom.h`. No xTBloom Python package
 is needed for this route.
 
+## Fetch the fork
+
+Use the [DeepXTB xTBloom fork](https://github.com/howhere7/xtbloom) and pin a
+full commit SHA. The commands below select the historical CPU reference
+revision for reproducing its recorded checks. For new work, set `revision`
+to the published fork commit required by the task and run the same build
+and acceptance steps.
+
+On a machine with GitHub access, make a bundle when the target cannot fetch
+the fork. Keep the revision reachable from a named fork branch, bundle the
+branch, and transfer it to the target with the source hash recorded.
+
+```bash
+git -C "$fork_checkout" bundle create "$bundle" "refs/remotes/origin/$fork_branch"
+git -C "$fork_checkout" bundle list-heads "$bundle"
+rsync -anvi "$bundle" n4:"$remote_bundle"
+rsync -avi "$bundle" n4:"$remote_bundle"
+```
+
+Set `remote_bundle` to the absolute path on n4. Clone from that bundle
+instead of cloning over HTTPS, then use the same detached checkout and SHA
+checks below. On n4, run CMake, compilation and tests through Slurm. DeepXTB
+loads the resulting shared library directly, so the xTBloom wheel is optional.
+
 ## Build from a clean checkout
 
 Use Linux x86-64 with glibc 2.27 or newer, Git, CMake 3.24 or newer, a
@@ -29,7 +53,7 @@ native_root=$(mktemp -d "${TMPDIR:-/tmp}/deepxtb-native-cpu.XXXXXX")
 src="$native_root/xtbloom"
 build="$native_root/build"
 revision=2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3
-git clone https://github.com/jinzhezenggroup/xtbloom.git "$src"
+git clone https://github.com/howhere7/xtbloom.git "$src"
 git -C "$src" checkout --detach "$revision"
 test "$(git -C "$src" rev-parse HEAD)" = "$revision"
 test -z "$(git -C "$src" status --porcelain)"
