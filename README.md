@@ -177,6 +177,9 @@ CPU callback 路径中，`self_consistent_torch` 返回的 `state` 是最终密�
 leaf。保留能量图时，bridge 将 native density buffer 复制到自有存储，因此每个
 ragged batch 成员的快照可以跨越后续 native solve 和 `bridge.close()`。
 
+固定 xTBloom fork 支持通过 [GFN2 SCC 初态接口](docs/gfn2-scc-state.md)
+导出收敛态并在独立 CPU context 中回灌。
+
 详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
 
 设置与所选后端兼容的 shared library：

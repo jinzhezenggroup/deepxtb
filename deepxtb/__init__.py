@@ -34,6 +34,7 @@ from .force import compute_frozen_correction_force
 from .frozen_baseline import FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
 from .implicit import ImplicitAdjointResult, implicit_adjoint_gradients
+from .initial_state import GFN2SCCIOResult, GFN2SCCState
 from .model import CorrectionResult, DeepXTBDPA4Model
 from .native_bridge import (
     DifferentiableSCCBatchResult,
@@ -95,6 +96,8 @@ __all__ = [
     "FrozenBaselineSnapshot",
     "HARTREE_PER_EV",
     "ImplicitAdjointResult",
+    "GFN2SCCIOResult",
+    "GFN2SCCState",
     "NATIVE_ABI_VERSION",
     "NativeABICheck",
     "NativeLibraryError",

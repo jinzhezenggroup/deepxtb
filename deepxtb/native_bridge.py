@@ -35,6 +35,12 @@ from .backend import (
 from .descriptor import NATIVE_SHELL_ACTIVE_AO_PROJECTION
 from .frozen_baseline import BASELINE_SOURCE, FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
+from .initial_state import (
+    GFN2_SCC_STATE_VERSION,
+    GFN2SCCIOResult,
+    GFN2SCCState,
+    _shell_count,
+)
 from .model import DeepXTBDPA4Model
 from .native_abi import (
     NATIVE_ABI_VERSION,
@@ -45,6 +51,7 @@ from .native_abi import (
     _ConstBuffer,
     _ContextOptions,
     _DeviceModel,
+    _Gfn2SccIO,
 )
 from .native_config import load_native_library
 from .scc_settings import SCCSettings, temperature_in_hartree
@@ -57,6 +64,7 @@ _DEVICE_TRAINING_GRADIENT = 1 << 2
 _BACKEND_CPU = 1
 _BACKEND_CUDA = 2
 _MODEL_GFN2 = 2
+_SCC_START_FRESH = 1
 _COMPUTE_ENERGY = 1 << 0
 _COMPUTE_FORCES = 1 << 1
 _COMPUTE_ATOMIC_CHARGES = 1 << 2
@@ -602,6 +610,23 @@ class NativeSCCBridge(SCCBridge):
             ctypes.POINTER(_BatchResult),
         ]
         library.xtbloom_compute.restype = ctypes.c_int32
+        self._gfn2_scc_io_init = getattr(library, "xtbloom_gfn2_scc_io_init", None)
+        self._compute_gfn2_scc_io = getattr(
+            library, "xtbloom_compute_gfn2_scc_io", None
+        )
+        if self._gfn2_scc_io_init is not None and self._compute_gfn2_scc_io is not None:
+            self._gfn2_scc_io_init.argtypes = [
+                ctypes.POINTER(_Gfn2SccIO), ctypes.c_size_t
+            ]
+            self._gfn2_scc_io_init.restype = ctypes.c_int32
+            self._compute_gfn2_scc_io.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_Batch),
+                ctypes.POINTER(_ComputeOptions),
+                ctypes.POINTER(_BatchResult),
+                ctypes.POINTER(_Gfn2SccIO),
+            ]
+            self._compute_gfn2_scc_io.restype = ctypes.c_int32
         library.xtbloom_context_set_external_energy_callback.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1397,6 +1422,7 @@ class NativeSCCBridge(SCCBridge):
         callback_enabled: bool,
         request_forces: bool,
         diagnostic_only: bool = False,
+        state_io: _Gfn2SccIO | None = None,
     ) -> BackendResult:
         """Run one native call and validate its result before exposing it."""
 
@@ -1472,38 +1498,47 @@ class NativeSCCBridge(SCCBridge):
         if request_forces:
             result.forces = _native_output(forces)
 
-        previous_error = self._callback_error
-        self._callback_error = None
-        if callback_enabled:
-            self._last_density_charge = None
-            self._last_density_spin = None
-            self._last_correction_energy_tensor = None
-            self._last_correction_force_tensor = None
-            self._last_density_state_tensor = None
-        if self.native_backend == "cuda-device":
-            self._set_device_model(callback_enabled)
-        elif callback_enabled:
-            self._set_callback(True)
-        elif not baseline_cpu:
-            self._set_callback(False)
-        try:
-            status = self._library.xtbloom_compute(
-                context,
-                ctypes.byref(batch),
-                ctypes.byref(options),
-                ctypes.byref(result),
-            )
-        finally:
+        callback_error = None
+        if state_io is not None:
+            options.scc_start_mode = _SCC_START_FRESH
+            fresh_context = self._create_context(backend=_BACKEND_CPU)
+            try:
+                status = self._compute_gfn2_scc_io(
+                    fresh_context, ctypes.byref(batch), ctypes.byref(options),
+                    ctypes.byref(result), ctypes.byref(state_io),
+                )
+                self._check_status(status, "computing xTBloom GFN2 SCC state I/O")
+            finally:
+                self._library.xtbloom_context_destroy(fresh_context)
+        else:
+            previous_error = self._callback_error
+            self._callback_error = None
+            if callback_enabled:
+                self._last_density_charge = None
+                self._last_density_spin = None
+                self._last_correction_energy_tensor = None
+                self._last_correction_force_tensor = None
+                self._last_density_state_tensor = None
             if self.native_backend == "cuda-device":
-                # Keep the just-computed training gradient buffer alive until
-                # ``_self_consistent_torch_device`` downloads it. Inference
-                # still restores the model after a temporary baseline probe.
-                if not (self.device_training and callback_enabled):
-                    self._set_device_model(True)
+                self._set_device_model(callback_enabled)
             elif callback_enabled:
                 self._set_callback(True)
-        callback_error = self._callback_error
-        self._callback_error = previous_error
+            elif not baseline_cpu:
+                self._set_callback(False)
+            try:
+                status = self._library.xtbloom_compute(
+                    context, ctypes.byref(batch), ctypes.byref(options),
+                    ctypes.byref(result),
+                )
+            finally:
+                if self.native_backend == "cuda-device":
+                    # Keep the training gradient until it is downloaded.
+                    if not (self.device_training and callback_enabled):
+                        self._set_device_model(True)
+                elif callback_enabled:
+                    self._set_callback(True)
+            callback_error = self._callback_error
+            self._callback_error = previous_error
         try:
             validation_message = _validate_scc_result(
                 overall_status=status,
@@ -1572,6 +1607,12 @@ class NativeSCCBridge(SCCBridge):
                 "scc_iterations": int(iterations[0]),
                 "scc_converged": bool(converged[0]),
                 "scc_status": int(statuses[0]),
+                **({
+                    "scc_start_mode": "fresh",
+                    "scc_mixer_history": int(options.scc_mixer_history),
+                    "scc_mixer_damping": float(options.scc_mixer_damping),
+                    "scc_mixer": "modified_broyden",
+                } if state_io is not None else {}),
                 "scc_max_iterations": self.max_scc_iterations,
                 "charge_tolerance": self.charge_tolerance,
                 "energy_tolerance": self.energy_tolerance,
@@ -1688,6 +1729,67 @@ class NativeSCCBridge(SCCBridge):
         """Return the same-build zero-temperature GFN2 energy in Hartree."""
 
         return self.baseline_singlepoint(structure).energy
+
+    def gfn2_scc_state_singlepoint(
+        self,
+        structure: StructureInput,
+        *,
+        initial_state: GFN2SCCState | None = None,
+        request_forces: bool = False,
+    ) -> GFN2SCCIOResult:
+        """Export a strict CPU GFN2 reduced state using a fresh native context.
+
+        Supplying a state starts the first SCC step from its packed values.
+        Otherwise xTBloom uses its default initial guess.
+        """
+        if self.native_backend != "cpu" or self.electronic_temperature != 0:
+            raise ValueError("GFN2 SCC state I/O requires zero-temperature CPU SCC")
+        if type(request_forces) is not bool:
+            raise ValueError("request_forces must be a boolean")
+        shell_count = _shell_count(structure)
+        if initial_state is not None:
+            if not isinstance(initial_state, GFN2SCCState):
+                raise TypeError("initial_state must be a GFN2SCCState")
+            initial_state._require_geometry(structure)
+        if self._gfn2_scc_io_init is None or self._compute_gfn2_scc_io is None:
+            raise RuntimeError("selected xTBloom library lacks GFN2 SCC state I/O")
+
+        state_values = np.full(shell_count + 9 * structure.atomic_numbers.size, np.nan)
+        residual = np.full(1, np.nan)
+        state_io = _Gfn2SccIO()
+        with self._lock:
+            if self._context is None:
+                raise RuntimeError("NativeSCCBridge is closed")
+            self._check_status(
+                self._gfn2_scc_io_init(ctypes.byref(state_io), ctypes.sizeof(state_io)),
+                "initializing xTBloom GFN2 SCC state I/O",
+            )
+            if (
+                state_io.struct_size != ctypes.sizeof(state_io)
+                or state_io.api_version != NATIVE_ABI_VERSION
+                or state_io.state_version != GFN2_SCC_STATE_VERSION
+            ):
+                raise RuntimeError("incompatible xTBloom GFN2 SCC state descriptor")
+            if initial_state is not None:
+                state_io.ordered_atomic_numbers = _native_buffer(
+                    initial_state.atomic_numbers
+                )
+                state_io.initial_state = _native_buffer(initial_state.values)
+            state_io.converged_state = _native_output(state_values)
+            state_io.first_residual_rms = _native_output(residual)
+            result = self._compute_native(
+                structure, callback_enabled=False, request_forces=request_forces,
+                state_io=state_io,
+            )
+        if not np.isfinite(residual[0]) or residual[0] < 0:
+            raise RuntimeError("xTBloom returned an invalid first SCC residual")
+        state = GFN2SCCState(structure, state_values)
+        result.metadata.update({
+            "initial_state_source": "default" if initial_state is None else "external",
+            "scc_state_version": state.state_version,
+            "scc_state_sha256": state.state_sha256,
+        })
+        return GFN2SCCIOResult(result, state, float(residual[0]))
 
     @property
     def frozen_input_identity(self) -> dict[str, Any]:
