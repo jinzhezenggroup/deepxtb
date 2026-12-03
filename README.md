@@ -8,6 +8,8 @@ DeepXTB-SC-DPA4 的本地开发骨架。
 投影。CUDA host staging 与 CUDA device evaluator 是实验路径。后端、表示、
 力推理和训练导数的验证范围见[原生能力与证据](docs/native-capabilities.md)。
 
+安装需要 Python 3.11 或更高版本。使用锁定环境时，按 `uv.lock` 安装依赖。
+
 在没有原生 xTBloom wheel 时，可用 `radial_geometry_features` 生成一个可微的
 径向参考几何表示，并用 `ToyBackend` 检查 calculator/电荷自旋接口；这两者只是
 开发夹具，不替代最终的 DPA4/SeZM 和 xTBloom SCC bridge。
