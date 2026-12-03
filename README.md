@@ -179,6 +179,8 @@ ragged batch 成员的快照可以跨越后续 native solve 和 `bridge.close()`
 
 固定 xTBloom fork 支持通过 [GFN2 SCC 初态接口](docs/gfn2-scc-state.md)
 导出收敛态并在独立 CPU context 中回灌。
+对冻结的几何清单，可用[收敛态标签导出](docs/gfn2-state-labels.md)逐帧生成并严格重载
+CPU FP64 标签；失败帧保留原因。该数据入口不代表已经训练初态预测器或证明 SCC 加速。
 
 详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
 
