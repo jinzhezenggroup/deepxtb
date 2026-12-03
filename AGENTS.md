@@ -26,9 +26,26 @@ repository rules, higher-priority instructions, or required scientific
 validation.
 
 Before changing architecture or scientific semantics, also read `README.md`,
-`DESIGN.md`. Do not publish, overwrite, or silently depend
-on unpublished modifications from sibling xTBloom or deepmd-kit worktrees.
-GitHub `main` and the active issue are the source of truth for repository work.
+`DESIGN.md`. GitHub `main` and the active issue are the source of truth for
+repository work.
+
+## xTBloom source
+
+Use [howhere7/xtbloom](https://github.com/howhere7/xtbloom) for all new
+DeepXTB development, builds and validation that use xTBloom. Pin the full
+published fork commit, build in an isolated checkout, and record the exact
+source, header and shared-library identities. Use the fork build for any
+Python adapter used alongside it. Upstream references can still identify
+historical evidence and source lineage.
+
+On n4, fetch the fork by Git and check out the pinned commit. Use a Git
+bundle transferred from a trusted fork checkout when n4 cannot reach GitHub.
+Build the shared library in a Slurm compute allocation and select it explicitly
+with `DEEPXTB_XTBLOOM_LIBRARY` or the command's `--library` argument.
+[CPU build procedure](docs/native-cpu-reference.md)
+
+Keep any upstream xTBloom or deepmd-kit working copies intact and use only
+published revisions of their code.
 
 ## Start-of-task protocol
 
