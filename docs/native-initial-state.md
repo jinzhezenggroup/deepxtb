@@ -1,8 +1,10 @@
 # Native SCC initial-state boundary
 
-Caller-owned initial electronic states are **unsupported** in the DeepXTB
-native bridge. The bridge rejects `warm_start` and uses xTBloom's default
-initial state. [Native bridge](../deepxtb/native_bridge.py)
+The ordinary DeepXTB bridge still rejects `warm_start`; the public xTBloom
+`FRESH`/`WARM` contract only reuses a compatible converged checkpoint from the
+same context. A separate opt-in state-I/O entry is now available in the
+published DeepXTB xTBloom fork. It accepts the versioned reduced GFN2 state
+described below for the bounded CPU path. [Native bridge](../deepxtb/native_bridge.py)
 
 ## Published xTBloom behavior
 
@@ -45,6 +47,22 @@ the state into the workspace. A matching converged-state export would supply
 training labels and an oracle replay. A read-only first-step observation would
 verify that the native Hamiltonian used the imported state. [xTBloom #570](https://github.com/jinzhezenggroup/xtbloom/issues/570)
 
-Native initial-state ingestion, replay and acceleration measurements are
-**NOT RUN**. The label and evaluation issues depend on the published state
-contract and its native acceptance. [DeepXTB #121](https://github.com/jinzhezenggroup/deepxtb/issues/121) · [DeepXTB #122](https://github.com/jinzhezenggroup/deepxtb/issues/122) · [DeepXTB #123](https://github.com/jinzhezenggroup/deepxtb/issues/123)
+## Published fork path
+
+The fork commit
+[`3554cc064baed8f63b84e94d22e2c69010fa6376`](https://github.com/howhere7/xtbloom/tree/3554cc064baed8f63b84e94d22e2c69010fa6376)
+adds an opt-in synchronous C API for one nonperiodic, neutral restricted
+H/C/N/O GFN2-xTB molecule on CPU FP64 at zero electronic temperature. DeepXTB
+exposes it through
+[`NativeSCCBridge.gfn2_scc_state_singlepoint()`](../deepxtb/native_bridge.py),
+which creates a fresh context, imports an optional reduced state before the
+first SCC step, exports the converged state, and reports the first mixer
+residual. The state layout and limits are documented in
+[`gfn2-scc-state.md`](gfn2-scc-state.md). The native default, converged-state
+replay, perturbed-state, and failure gates were executed against the pinned
+fork/library in [#129](https://github.com/jinzhezenggroup/deepxtb/pull/129).
+
+This does not establish CUDA state I/O, finite-temperature or unrestricted
+support, broader elements, learned-predictor quality, or SCC acceleration.
+Those remain under [DeepXTB #122](https://github.com/jinzhezenggroup/deepxtb/issues/122)
+and [DeepXTB #123](https://github.com/jinzhezenggroup/deepxtb/issues/123).
