@@ -35,6 +35,8 @@ def predict_unlabeled_structure(
         charge=structure_document["charge"],
         multiplicity=structure_document["multiplicity"],
     )
+    if structure.charge != 0 or structure.multiplicity != 1:
+        raise ValueError("initial-state prediction requires a neutral singlet")
     source = Path(bundle_manifest)
     if source.is_dir():
         source = source / "manifest.json"
@@ -51,6 +53,7 @@ def predict_unlabeled_structure(
         "format": "deepxtb.gfn2_initial_state_prediction", "version": 1,
         "state_version": state.state_version,
         "atomic_numbers": state.atomic_numbers.tolist(),
+        "charge": structure.charge, "multiplicity": structure.multiplicity,
         "coordinate_sha256": state.coordinate_sha256,
         "state_sha256": state.state_sha256,
         "state_file": "state.npy", "state_file_sha256": file_hash(state_file),

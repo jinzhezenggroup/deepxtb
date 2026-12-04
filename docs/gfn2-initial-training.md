@@ -29,8 +29,7 @@ after selection and is not used for tuning.
 ## GPU training and artifact
 
 On an allocated GPU compute node with a clean exact Git checkout, the locked
-environment and immutable
-geometry/label artifacts, run:
+environment and immutable geometry/label artifacts, run:
 
 ```bash
 uv run --locked --no-sync python -m deepxtb.initial_state_train \
@@ -44,8 +43,8 @@ uv run --locked --no-sync python -m deepxtb.initial_state_train \
 The command requires an actual CUDA model with FP64 parameters. It writes
 `history.json` and `best/manifest.json` plus `best/weights.npz`. The JSON
 records geometry and label identities, frozen split hash, label provenance,
-training-only scales, code commit, seed, optimization and observed GPU/runtime
-identity. The bundle loader validates all tensor names, shapes, dtype,
+training-only scales, code commit, seed, optimization, lockfile hash, Python,
+host and observed GPU/runtime identity. The bundle loader validates all tensor names, shapes, dtype,
 finiteness and file hashes without `torch.load` or pickle.
 
 For a new unlabeled structure, write a JSON object containing
@@ -58,7 +57,10 @@ uv run --locked --no-sync python -m deepxtb.initial_state_predict \
 ```
 
 The output contains a geometry-bound `state.npy` and manifest. It does not
-perform native SCC. For native use, load the bundle and call
+perform native SCC. It records the neutral-singlet charge and multiplicity.
+Before native use, compare the label provenance library SHA, source commit and
+SCC settings with the actual `NativeSCCBridge` library and configuration. Then
+load the bundle and call
 `bundle.model.predict(structure)` to obtain a `GFN2SCCState` for that exact
 structure, then pass it to `NativeSCCBridge.gfn2_scc_state_singlepoint`.
 

@@ -81,6 +81,14 @@ def load_initial_state_bundle(
 ) -> InitialStateBundle:
     """Strictly reconstruct a CPU/GPU FP64 model without executable loading."""
 
+    try:
+        selected_device = torch.device(device)
+    except (RuntimeError, ValueError) as error:
+        raise ValueError("bundle device must be cpu or cuda[:N]") from error
+    if selected_device.type not in {"cpu", "cuda"}:
+        raise ValueError("bundle device must be cpu or cuda[:N]")
+    if selected_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("requested bundle CUDA device is unavailable")
     source = Path(path)
     if source.is_dir():
         source = source / "manifest.json"
@@ -141,6 +149,6 @@ def load_initial_state_bundle(
                 raise ValueError("initial-state radial centers differ from model")
             reconstructed[name] = torch.from_numpy(array.copy())
     model.load_state_dict(reconstructed, strict=True)
-    model.to(device)
+    model.to(selected_device)
     model.eval()
     return InitialStateBundle(model, manifest)

@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import math
+import platform
 import re
 import subprocess
 from pathlib import Path
@@ -23,9 +24,17 @@ from .initial_state_model import (
     SupervisedStateFrame,
     load_supervised_states,
 )
-from .prediction import canonical_hash
+from .prediction import canonical_hash, file_hash
 
 _QUAD_WEIGHTS = (1.0, 2.0, 1.0, 2.0, 2.0, 1.0)
+
+
+def _require_usable_partitions(dataset: SupervisedStateDataset) -> None:
+    for partition in ("train", "validation", "test"):
+        if not dataset.partitions[partition]:
+            raise ValueError(
+                f"at least one PASS {partition} label is required"
+            )
 
 
 def _require_clean_source(code_commit: str) -> None:
@@ -187,8 +196,7 @@ def run_training(
         expected_library_sha256=expected_library_sha256,
         expected_source_commit=expected_source_commit,
     )
-    if not dataset.partitions["train"] or not dataset.partitions["validation"]:
-        raise ValueError("PASS train and validation labels are required")
+    _require_usable_partitions(dataset)
     target = Path(output)
     if target.exists():
         raise FileExistsError(target)
@@ -242,6 +250,11 @@ def run_training(
         "gpu_name": torch.cuda.get_device_name(selected),
         "torch_version": str(torch.__version__),
         "torch_cuda": torch.version.cuda,
+        "python_version": platform.python_version(),
+        "hostname": platform.node(),
+        "uv_lock_sha256": file_hash(
+            Path(__file__).resolve().parents[1] / "uv.lock"
+        ),
         "native_scc_during_training": False,
     }
     identity = {
@@ -291,6 +304,13 @@ def run_training(
     result = {
         "format": "deepxtb.initial_state_training", "version": 1,
         "status": "PASS", "identity": identity, "coverage": dataset.coverage,
+        "molecule_counts": {
+            partition: len({
+                row["group_id"] for row in dataset.records
+                if row["partition"] == partition
+            })
+            for partition in ("train", "validation", "test")
+        },
         "failed_labels": [row for row in dataset.records if row["status"] == "FAIL"],
         "best_epoch": best_epoch, "best_validation_loss": best_loss,
         "reload_max_abs_difference": reload_delta,
@@ -301,6 +321,7 @@ def run_training(
         },
         "test_used_for_training_or_selection": False,
         "bundle_manifest": str(bundle_path),
+        "bundle_manifest_sha256": file_hash(bundle_path),
     }
     (target / "history.json").write_text(
         json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n",

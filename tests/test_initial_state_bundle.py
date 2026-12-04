@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from deepxtb import (
     save_initial_state_bundle,
 )
 from deepxtb.initial_state_predict import predict_unlabeled_structure
+from deepxtb.initial_state_train import _require_usable_partitions
 
 
 def identity() -> dict:
@@ -82,6 +84,23 @@ def test_bundle_requires_fp64(tmp_path: Path) -> None:
             model, tmp_path / "bundle", training_identity=identity(),
             validation_loss=0.25,
         )
+
+
+def test_missing_held_out_labels_cannot_be_reported_as_training_pass() -> None:
+    dataset = SimpleNamespace(partitions={
+        "train": (object(),), "validation": (object(),), "test": (),
+    })
+    with pytest.raises(ValueError, match="PASS test label"):
+        _require_usable_partitions(dataset)
+
+
+def test_bundle_rejects_unsupported_execution_device(tmp_path: Path) -> None:
+    model = GeometricInitialStateModel(hidden_dim=4, radial_centers=3)
+    path = save_initial_state_bundle(
+        model, tmp_path / "bundle", training_identity=identity(), validation_loss=0.25
+    )
+    with pytest.raises(ValueError, match="cpu or cuda"):
+        load_initial_state_bundle(path, device="meta")
 
 
 def test_unlabeled_prediction_is_replayable_and_has_no_native_claim(
