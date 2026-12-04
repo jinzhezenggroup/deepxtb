@@ -210,7 +210,8 @@ F_surrogate = F_native + F_FD - stop_gradient(F_FD)
 
 ## xTBloom 集成边界
 
-不能修改或发布 `../xtbloom`、`../deepmd-kit` 的工作树版本。DeepXTB 通过本地扩展层接入：
+DeepXTB 使用 [howhere7/xtbloom](https://github.com/howhere7/xtbloom) 的固定提交。
+需要修改原生接口时，在该 fork 的隔离工作树开发。DeepXTB 通过以下原生扩展接入：
 
 - wavefunction/density export：导出密度、spin density、orbital offsets 和 AO 映射；
 - shell projection metadata：导出 shell-to-atom、shell orbital offsets、主量子数和角动量；
@@ -230,8 +231,7 @@ xTBloom 的 native callback 已提供 Hamiltonian/能量/force 注入 seam，bri
 当前 force callback 已同时收缩 native AO overlap 坐标导数；如果切换到
 DeepATB/DPA4 的独立 ghost-atom projection basis，还需导出该 basis 的对应
 导数张量。
-这样适配代码可以只存在于本仓库和隔离 worktree 中，不需要改写或发布上游
-Python/C++ 包。
+DeepXTB 适配代码位于本仓库，xTBloom 的原生接口改动通过 fork 发布。
 
 ## 验收标准
 
@@ -246,4 +246,5 @@ Python/C++ 包。
 
 ## 保密开发约束
 
-当前阶段只在本地 `deepxtb` 工作区开发。不得向远程仓库推送、发布 wheel、提交 PR，或以任何形式发布对 `../xtbloom`/`../deepmd-kit` 的修改。对这两个目录的现有用户改动保持原样；所有 DeepXTB 适配先放在本仓库的独立接口和本地补丁中。
+保留上游 xTBloom 与 deepmd-kit 工作树中的现有改动。DeepXTB 可使用已发布的
+fork 提交和独立构建所得共享库。记录所用源码、头文件及共享库身份。

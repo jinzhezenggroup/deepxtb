@@ -8,7 +8,9 @@ DeepXTB-SC-DPA4 的本地开发骨架。
 投影。CUDA host staging 与 CUDA device evaluator 是实验路径。后端、表示、
 力推理和训练导数的验证范围见[原生能力与证据](docs/native-capabilities.md)。
 
-在没有原生 xTBloom wheel 时，可用 `radial_geometry_features` 生成一个可微的
+安装需要 Python 3.11 或更高版本。使用锁定环境时，按 `uv.lock` 安装依赖。
+
+在没有原生 xTBloom 共享库时，可用 `radial_geometry_features` 生成一个可微的
 径向参考几何表示，并用 `ToyBackend` 检查 calculator/电荷自旋接口；这两者只是
 开发夹具，不替代最终的 DPA4/SeZM 和 xTBloom SCC bridge。
 
@@ -177,7 +179,11 @@ CPU callback 路径中，`self_consistent_torch` 返回的 `state` 是最终密�
 leaf。保留能量图时，bridge 将 native density buffer 复制到自有存储，因此每个
 ragged batch 成员的快照可以跨越后续 native solve 和 `bridge.close()`。
 
-详细方案见 [DESIGN.md](DESIGN.md)。开发约束要求不发布或推送 `../xtbloom`、`../deepmd-kit` 的修改。
+固定 xTBloom fork 支持通过 [GFN2 SCC 初态接口](docs/gfn2-scc-state.md)
+导出收敛态并在独立 CPU context 中回灌。
+
+详细方案见 [DESIGN.md](DESIGN.md)。原生依赖从
+[howhere7/xtbloom](https://github.com/howhere7/xtbloom) 的固定提交构建。
 
 设置与所选后端兼容的 shared library：
 
@@ -316,6 +322,28 @@ The [frozen SPICE monomer subset](reference_sets/spice_des_monomers_v1/README.md
 provides real total energies and forces with fixed molecule groups for training,
 validation, and test. The offline importer generates a DATA01 manifest from the
 versioned, checksum-verified source records.
+
+To freeze geometries for [learning SCC initial states][scc-initial-training],
+prepare a separate DATA01 cohort from the frozen SPICE manifest:
+
+```bash
+uv run --locked python -m tools.import_spice_des_monomers --output outputs/spice-v1
+uv run --locked python -m deepxtb.scc_geometry outputs/spice-v1/manifest.json \
+  --output outputs/scc-geometries
+```
+
+The command accepts DATA01 datasets of neutral H/C/N/O singlets with explicit
+train, validation and test IDs in `metadata.splits`. Groups must identify whole
+molecules. The command rejects groups and identical ordered structure
+fingerprints that cross partitions. It preserves atom and split order, drops
+energy and force labels and free-form metadata, and records source hashes,
+per-frame structure hashes and counts per partition. The resulting manifest
+can be read with `load_reference_dataset`; iterate over its frames and call
+`frame.as_structure_input()` to obtain structures of their original sizes.
+Electronic-state label generation and GPU training depend on the public SCC
+initial-state contract.
+
+[scc-initial-training]: https://github.com/jinzhezenggroup/deepxtb/issues/122
 
 ## Smooth charge-spin reference
 
