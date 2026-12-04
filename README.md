@@ -354,6 +354,8 @@ SCC solve. Its shell charges sum to zero, and its Cartesian dipole and
 quadrupole blocks follow rotations of the input geometry. The model contract
 does not establish predictive accuracy or SCC acceleration; GPU training and
 paired native evaluation remain under issues #122 and #123.
+The [GPU FP64 training and safe artifact command](docs/gfn2-initial-training.md)
+records full label coverage, frozen split identity and held-out state error.
 
 [scc-initial-training]: https://github.com/jinzhezenggroup/deepxtb/issues/122
 
