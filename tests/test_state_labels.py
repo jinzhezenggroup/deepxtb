@@ -15,6 +15,7 @@ from deepxtb import (
     load_reference_dataset,
     save_reference_dataset,
 )
+from deepxtb.initial_state_model import load_supervised_states
 from deepxtb.prediction import (
     canonical_hash,
     dataset_identity,
@@ -160,6 +161,43 @@ def test_export_and_reload_covers_all_frames(exported) -> None:
     np.testing.assert_array_equal(state.values, np.zeros_like(state.values))
 
 
+def test_supervised_reader_keeps_mixed_sizes_and_frozen_splits(exported) -> None:
+    geometry, output, bridge = exported
+    training_set = load_supervised_states(
+        geometry, output,
+        expected_library_sha256=file_hash(bridge._library._name),
+        expected_source_commit=_SOURCE,
+    )
+    splits = training_set.partitions
+    assert {name: len(rows) for name, rows in splits.items()} == {
+        "train": 16, "validation": 8, "test": 8,
+    }
+    assert training_set.coverage == {
+        "train": {"planned": 16, "passed": 16, "failed": 0},
+        "validation": {"planned": 8, "passed": 8, "failed": 0},
+        "test": {"planned": 8, "passed": 8, "failed": 0},
+    }
+    assert len(training_set.records) == 32
+    sizes = {
+        row.frame.atomic_numbers.size for rows in splits.values() for row in rows
+    }
+    assert len(sizes) > 1
+    groups = [
+        {row.frame.group_id for row in rows} for rows in splits.values()
+    ]
+    assert all(
+        not left & right
+        for i, left in enumerate(groups) for right in groups[i + 1:]
+    )
+    for partition, rows in splits.items():
+        assert all(row.partition == partition for row in rows)
+        assert all(
+            row.state.shell_count + 9 * row.frame.atomic_numbers.size
+            == row.state.values.size
+            for row in rows
+        )
+
+
 def test_native_failure_is_retained_without_a_state(tmp_path: Path) -> None:
     geometry = _geometry_manifest(tmp_path)
     bridge = _FakeBridge(_library(tmp_path), fail_frame="3")
@@ -171,9 +209,18 @@ def test_native_failure_is_retained_without_a_state(tmp_path: Path) -> None:
     assert labels.records[3]["failure"]["message"] == "deliberate native failure"
     assert labels.records[3]["frame_id"] not in labels.states
     assert len(bridge.calls) == 32
+    training_set = load_supervised_states(geometry, output)
+    partition = labels.records[3]["partition"]
+    assert len(training_set.records) == 32
+    assert training_set.records[3]["status"] == "FAIL"
+    assert (
+        training_set.records[3]["failure"]["message"]
+        == "deliberate native failure"
+    )
+    assert training_set.coverage[partition]["failed"] == 1
+    assert sum(len(rows) for rows in training_set.partitions.values()) == 31
     assert not (output.parent / "state-000003.npy").exists()
     document = json.loads(output.read_text())
-    partition = labels.records[3]["partition"]
     assert document["coverage"][partition]["failed"] == 1
     document["records"][3]["state_file"] = "state-000000.npy"
     output.write_text(json.dumps(document))
