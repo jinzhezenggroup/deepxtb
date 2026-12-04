@@ -10,6 +10,7 @@ DeepXTB also needs the separate experimental external-energy extension from
 that source revision. Use a shared library built from source with the
 extension exports. The upstream install excludes the extension header.
 [CPU build and library identity](native-cpu-reference.md) ·
+[Native SCC initial-state boundary](native-initial-state.md) ·
 [Pinned extension ABI](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/include/xtbloom/xtbloom_external_energy.h) ·
 [Upstream install rules](https://github.com/jinzhezenggroup/xtbloom/blob/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3/CMakeLists.txt#L4931-L4936)
 
