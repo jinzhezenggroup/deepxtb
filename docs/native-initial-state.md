@@ -38,14 +38,13 @@ ordering and the valence-electron convention used by xTBloom.
 converged solve for the fixed-density correction graph. The snapshot has no
 native import entry point. [Baseline snapshot contract](feedback-protocol.md#owned-uncorrected-baseline-inputs)
 
-## Upstream handoff
+## Historical upstream handoff
 
-The upstream proposal covers nonperiodic CPU FP64 GFN2-xTB and a versioned
-reduced-state input containing those three mixer fields. The transaction would
-validate shape, finite values, topology, order, charge and spin before copying
-the state into the workspace. A matching converged-state export would supply
-training labels and an oracle replay. A read-only first-step observation would
-verify that the native Hamiltonian used the imported state. [xTBloom #570](https://github.com/jinzhezenggroup/xtbloom/issues/570)
+The original proposal covered nonperiodic CPU FP64 GFN2-xTB and a versioned
+reduced-state input containing those three mixer fields. It specified checks
+for shape, finite values, topology, order, charge and spin before copying the
+state into the workspace, plus converged-state export and a first-step
+observation. [xTBloom #570](https://github.com/jinzhezenggroup/xtbloom/issues/570)
 
 ## Published fork path
 
