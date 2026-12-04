@@ -111,6 +111,21 @@ class _BatchResult(ctypes.Structure):
     ]
 
 
+class _Gfn2SccIO(ctypes.Structure):
+    """Caller-owned reduced GFN2 SCC state descriptor from fork ABI v1."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("state_version", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("ordered_atomic_numbers", _ConstBuffer),
+        ("initial_state", _ConstBuffer),
+        ("converged_state", _Buffer),
+        ("first_residual_rms", _Buffer),
+    ]
+
+
 class _DeviceModel(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
