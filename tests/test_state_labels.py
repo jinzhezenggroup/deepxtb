@@ -23,8 +23,8 @@ from deepxtb.prediction import (
     structure_hash,
 )
 from deepxtb.scc_settings import SCCSettings
-from deepxtb.state_labels import export_state_labels, load_state_labels
 from deepxtb.state_label_shards import export_sharded_state_labels
+from deepxtb.state_labels import export_state_labels, load_state_labels
 from tools import import_spice_des_monomers as importer
 
 _SOURCE = "3554cc064baed8f63b84e94d22e2c69010fa6376"

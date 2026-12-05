@@ -195,7 +195,9 @@ def export_sharded_state_labels(
                 file_hash(bridge._library._name) != provenance["library_sha256"]
                 or file_hash(header_path) != provenance["native_header_sha256"]
             ):
-                raise ValueError("geometry, native library or header changed during export")
+                raise ValueError(
+                    "geometry, native library or header changed during export"
+                )
             _write_json(pending / "manifest.json", {
                 "format": _SHARD_FORMAT, "version": 1,
                 "plan_sha256": plan_hash, "start": start, "stop": stop,
