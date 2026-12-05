@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430">
+<rect width="920" height="430" fill="white"/>
+<text x="32" y="35" font-size="20" font-family="sans-serif" fill="#222">cco: paired SCC outcomes</text>
+<text x="32" y="58" font-size="13" font-family="sans-serif" fill="#222">Median over 30 same-state pairs per frame</text>
+<line x1="55" y1="350" x2="450" y2="350" stroke="#333"/>
+<line x1="525" y1="350" x2="890" y2="350" stroke="#333"/>
+<text x="60" y="90" font-size="15" font-family="sans-serif" fill="#222">SCC iteration delta (learned - default)</text>
+<text x="530" y="90" font-size="15" font-family="sans-serif" fill="#222">End-to-end time (ms)</text>
+<text x="530" y="405" font-size="12" font-family="sans-serif" fill="#2364aa">Default</text>
+<text x="620" y="405" font-size="12" font-family="sans-serif" fill="#c15c21">Learned</text>
+<text x="55" y="151" font-size="12" font-family="sans-serif" fill="#222">cco-0</text>
+<rect x="250" y="135" width="115.00" height="20" fill="#397c71"/>
+<text x="375.0" y="151" font-size="12" font-family="sans-serif" fill="#222">-1</text>
+<rect x="590" y="135" width="174.24" height="17" fill="#2364aa"/>
+<text x="770.2438752703767" y="148" font-size="11" font-family="sans-serif" fill="#222">3.211</text>
+<rect x="590" y="157" width="245.76" height="17" fill="#c15c21"/>
+<text x="841.7627118644068" y="170" font-size="11" font-family="sans-serif" fill="#222">4.529</text>
+<text x="55" y="208" font-size="12" font-family="sans-serif" fill="#222">cco-12</text>
+<rect x="250" y="192" width="115.00" height="20" fill="#397c71"/>
+<text x="375.0" y="208" font-size="12" font-family="sans-serif" fill="#222">-1</text>
+<rect x="590" y="192" width="172.50" height="17" fill="#2364aa"/>
+<text x="768.4957488804569" y="205" font-size="11" font-family="sans-serif" fill="#222">3.179</text>
+<rect x="590" y="214" width="244.32" height="17" fill="#c15c21"/>
+<text x="840.3155440684494" y="227" font-size="11" font-family="sans-serif" fill="#222">4.503</text>
+<text x="55" y="265" font-size="12" font-family="sans-serif" fill="#222">cco-25</text>
+<rect x="250" y="249" width="0.00" height="20" fill="#397c71"/>
+<text x="260" y="265" font-size="12" font-family="sans-serif" fill="#222">+0</text>
+<rect x="590" y="249" width="167.61" height="17" fill="#2364aa"/>
+<text x="763.6094922600802" y="262" font-size="11" font-family="sans-serif" fill="#222">3.089</text>
+<rect x="590" y="271" width="244.34" height="17" fill="#c15c21"/>
+<text x="840.3375740313357" y="284" font-size="11" font-family="sans-serif" fill="#222">4.503</text>
+<text x="55" y="322" font-size="12" font-family="sans-serif" fill="#222">cco-37</text>
+<rect x="250" y="306" width="115.00" height="20" fill="#397c71"/>
+<text x="375.0" y="322" font-size="12" font-family="sans-serif" fill="#222">-1</text>
+<rect x="590" y="306" width="172.31" height="17" fill="#2364aa"/>
+<text x="768.3122924653866" y="319" font-size="11" font-family="sans-serif" fill="#222">3.176</text>
+<rect x="590" y="328" width="243.85" height="17" fill="#c15c21"/>
+<text x="839.8469190081848" y="341" font-size="11" font-family="sans-serif" fill="#222">4.494</text>
+</svg>
