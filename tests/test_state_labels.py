@@ -250,7 +250,9 @@ def test_cuda_batch_resume_matches_continuous(exported, tmp_path, monkeypatch) -
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA GPU required")
-def test_full_batch_matches_previous_eager_update(exported, tmp_path, monkeypatch) -> None:
+def test_full_batch_matches_previous_eager_update(
+    exported, tmp_path, monkeypatch,
+) -> None:
     monkeypatch.setattr("deepxtb.initial_state_train._require_clean_source",
                         lambda commit: None)
     geometry, labels, _ = exported
