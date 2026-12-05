@@ -342,8 +342,18 @@ energy and force labels and free-form metadata, and records source hashes,
 per-frame structure hashes and counts per partition. The resulting manifest
 can be read with `load_reference_dataset`; iterate over its frames and call
 `frame.as_structure_input()` to obtain structures of their original sizes.
-Electronic-state label generation and GPU training depend on the public SCC
-initial-state contract.
+Strict reduced-state labels can then be exported with
+`python -m deepxtb.state_labels`; see
+[the label artifact contract](docs/gfn2-state-labels.md). The experimental
+geometry-only `GeometricInitialStateModel` reads this frozen cohort through
+`load_supervised_states(geometry_manifest, label_manifest)`, which returns
+successful samples by frozen split alongside all planned rows, failure counts
+and label provenance. It predicts a
+version-1 `GFN2SCCState` from elements and bohr coordinates without a prior
+SCC solve. Its shell charges sum to zero, and its Cartesian dipole and
+quadrupole blocks follow rotations of the input geometry. The model contract
+does not establish predictive accuracy or SCC acceleration; GPU training and
+paired native evaluation remain under issues #122 and #123.
 
 [scc-initial-training]: https://github.com/jinzhezenggroup/deepxtb/issues/122
 
