@@ -37,7 +37,10 @@ def merge_entries(selection_path: Path, response_dir: Path, output: Path) -> Pat
     groups = set(sum(selection["group_splits"].values(), []))
     indices = selection["selection"]["conformer_indices"]
     expected = {f"{group}-{index}" for group in groups for index in indices}
-    if set(records) != expected or len(records) != selection["selection"]["planned_frames"]:
+    if (
+        set(records) != expected
+        or len(records) != selection["selection"]["planned_frames"]
+    ):
         raise ValueError("bulk responses do not cover the selected geometries")
     data = (json.dumps(records, sort_keys=True, separators=(",", ":")) + "\n").encode()
     if hashlib.sha256(data).hexdigest() != source["selected_entries_sha256"]:
