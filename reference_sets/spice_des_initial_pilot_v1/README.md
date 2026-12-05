@@ -95,3 +95,38 @@ uv run --locked --no-sync python -m tools.import_qca_initial_geometries \
 Native
 GFN2 labels and a GPU training result require separate exact library and
 Slurm evidence.
+
+## Expanded 10,250-frame follow-up
+
+`source_10250.json` freezes a separate follow-up selection from the same
+QCArchive dataset 340 release. It includes all 205 eligible new neutral
+H/C/N/O singlet molecule groups with 3–22 atoms and conformers 0–49, for
+10,250 geometries. The 109 pilot groups remain included. The 96 additional
+groups enter training only; the pilot's 11 validation and 11 test molecule
+groups remain identical. Thus the partitions contain 183/11/11 groups and
+9,150/550/550 frames. The additional 15–22 atom stratum is experimental and
+must be reported separately; the unchanged test molecules do not validate
+generalization to that stratum.
+
+The source manifest pins the pilot selection hash, all 21 bounded raw-response
+hashes, and the SHA-256 of the combined 10,250 selected QCSchema entries. It
+is an input to the same strict geometry importer. The importer checks that
+every extra eligible group enters train, the original validation/test groups
+stay fixed, and all included groups retain a deterministic order within their
+partition. Source records and materialized DATA01 arrays stay outside Git.
+
+To reproduce the expansion, fetch the 205 groups' 50 entries each in batches
+of 500 from the `bulkFetch` endpoint described above. Save the 21 responses
+under the exact filenames in `source.bulk_response_sha256`. Then run:
+
+```bash
+uv run --locked --no-sync python -m tools.merge_qca_initial_entries \
+  --selection reference_sets/spice_des_initial_pilot_v1/source_10250.json \
+  --response-dir RAW_RESPONSES --output selected_10250.json
+```
+
+The merge command verifies each response SHA-256, the complete selected name
+set and the combined selected-entry SHA-256 before writing output. Run the importer with
+`--selection reference_sets/spice_des_initial_pilot_v1/source_10250.json`
+and the same dataset, entry-name and first-entry audit responses as the pilot.
+Use `--verify` on the resulting DATA01 manifest before native labeling.
