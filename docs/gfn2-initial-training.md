@@ -96,3 +96,7 @@ Offline state error is distinct from SCC acceleration. Default SAD-state
 error is `UNAVAILABLE` because the pinned native API does not export the
 pre-SCC default state. Native convergence, same-state checks and end-to-end
 timing belong to [the paired evaluation protocol](learned-scc-initial-state-evaluation.md).
+
+The measured 1,090-frame CUDA FP64 pilot, epoch-boundary restart comparison,
+held-out block errors and resource extrapolation for Issue #136 are recorded
+in [the pilot report](issue136-gpu-pilot.md).
