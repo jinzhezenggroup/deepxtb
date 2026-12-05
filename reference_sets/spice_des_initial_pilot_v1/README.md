@@ -1,0 +1,89 @@
+# SPICE DES monomer geometry pilot for reduced GFN2 SCC states
+
+This **geometry-only** selection is from MolSSI ML QCArchive singlepoint dataset
+340, `SPICE DES Monomers Single Points Dataset v1.1`. The release identity and
+SHA-256 of the public dataset, entry-name list, one-entry-per-group audit and
+selected entries are frozen in `source.json`. The SPICE DFT energies, forces
+and multipoles are never imported as GFN2 labels. Source: [SPICE article](https://doi.org/10.1038/s41597-022-01882-6),
+[SPICE 2.0.1 release](https://doi.org/10.5281/zenodo.10975225); data license CC0.
+
+The audit examines the first entry of all 374 source groups. It predeclares
+neutral restricted singlet H/C/N/O, 3–14 atoms, zero electronic temperature,
+and excludes the eight molecule groups in the original 32-frame fixture.
+Every eligible new group contributes conformer indices 0–9, before any native
+label or model result is seen. The 109 groups and 1,090 selected entry names
+are fixed by `source.json`; SHA-256 sorting of `deepxtb-136-v1:group_id` freezes
+87/11/11 whole-molecule train/validation/test groups. The 3–9, 10–12 and
+13–14 atom strata are reported separately; native/model behavior for the larger
+strata still needs validation before a scientific pilot claim.
+
+`tools/import_qca_initial_geometries.py` checks the original response hashes,
+all selected QCSchema charge/multiplicity and atom order, finite bohr
+coordinates, source molecule IDs/hashes, mapped SMILES, exact bond-graph
+identity across groups, and rigid/permutation-invariant structure fingerprints.
+It records every audit rejection category and partition/size/element counts in
+the DATA01 metadata. Any changed source, duplicate, missing row or unsupported
+state fails before importing. The existing 32-frame importer and its artifact
+are independent and unchanged.
+
+## Selective source retrieval
+
+These HTTP requests fetch only entry names and 1,464 QCSchema geometries. They
+do not download the full SPICE release. Run them on a networked host; run the
+Python importer and its verification in a pinned n4 Slurm compute allocation.
+The response files are data artifacts and stay outside Git. Recheck the exact
+response hashes in `source.json`; the importer rejects changes.
+
+```bash
+base=https://ml.qcarchive.molssi.org/api/v1
+curl -fsSL "$base/datasets/singlepoint/340" -o dataset.json
+curl -fsSL "$base/datasets/singlepoint/340/entry_names" -o entry_names.json
+jq -n --slurpfile names entry_names.json \
+  '{names:($names[0] | map({name:.,group:(sub("-[0-9]+$";""))}) \
+    | group_by(.group) | map(.[0].name))}' > audit_request.json
+curl -fsSL -H 'Content-Type: application/json' \
+  --data-binary @audit_request.json \
+  "$base/datasets/singlepoint/340/entries/bulkFetch" -o audit_entries.json
+```
+
+`source.json` contains the selected groups in `group_splits`. Request indices
+0–9 for each group in bounded batches of 500 names:
+
+```bash
+jq -n --slurpfile names entry_names.json --slurpfile source \
+  reference_sets/spice_des_initial_pilot_v1/source.json \
+  '($source[0].group_splits | [.[][]]) as $groups |
+   [$names[0][] | . as $name | (sub("-[0-9]+$";"")) as $group |
+    (capture("-(?<number>[0-9]+)$").number|tonumber) as $index |
+    select(($groups|index($group)) != null and $index < 10) | $name] | sort' \
+  > selected_names.json
+for segment in 0 1 2; do
+  jq -n --slurpfile names selected_names.json --argjson segment "$segment" \
+    '{names:($names[0][($segment*500):(($segment+1)*500)])}' \
+    > "request-$segment.json"
+  curl -fsSL -H 'Content-Type: application/json' \
+    --data-binary "@request-$segment.json" \
+    "$base/datasets/singlepoint/340/entries/bulkFetch" \
+    -o "selected-$segment.json"
+done
+jq -s add selected-0.json selected-1.json selected-2.json \
+  > selected_entries.json
+```
+
+The published selection hashes that combined file, so the parser will not
+silently use a different response or group list.
+
+```bash
+uv run --locked --no-sync python -m tools.import_qca_initial_geometries \
+  --selection reference_sets/spice_des_initial_pilot_v1/source.json \
+  --dataset dataset.json --entry-names entry_names.json \
+  --audit-entries audit_entries.json --selected-entries selected_entries.json \
+  --output RUNS/issue136-geometries
+```
+
+The output is a DATA01 geometry manifest for `deepxtb.state_labels`. Source
+entry names, molecule IDs/hashes, frozen splits and per-frame structure hashes
+remain in the manifest; the raw responses and generated arrays remain outside
+Git. A successful import verifies the new manifest by reloading it. Native
+GFN2 labels and a GPU training result require separate exact library and
+Slurm evidence.
