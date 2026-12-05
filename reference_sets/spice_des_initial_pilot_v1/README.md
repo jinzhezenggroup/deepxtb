@@ -84,6 +84,14 @@ uv run --locked --no-sync python -m tools.import_qca_initial_geometries \
 The output is a DATA01 geometry manifest for `deepxtb.state_labels`. Source
 entry names, molecule IDs/hashes, frozen splits and per-frame structure hashes
 remain in the manifest; the raw responses and generated arrays remain outside
-Git. A successful import verifies the new manifest by reloading it. Native
+Git. A successful import verifies the new manifest by reloading it. Later,
+independently verify its saved array hashes and split/structure identities with:
+
+```bash
+uv run --locked --no-sync python -m tools.import_qca_initial_geometries \
+  --verify RUNS/issue136-geometries/manifest.json
+```
+
+Native
 GFN2 labels and a GPU training result require separate exact library and
 Slurm evidence.

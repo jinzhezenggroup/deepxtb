@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from deepxtb.reference_data import ReferenceFrame
+from deepxtb.prediction import canonical_hash, file_hash, structure_hash
+from deepxtb.reference_data import ReferenceFrame, save_reference_dataset
 from tools.import_qca_initial_geometries import (
     _graph,
     _same_graph,
     _structure_fingerprint,
+    verify_geometry_manifest,
 )
 
 
@@ -53,3 +57,36 @@ def test_duplicate_structure_fingerprint_is_rigid_and_order_independent() -> Non
 def test_graph_rejects_invalid_connectivity(edge) -> None:
     with pytest.raises(ValueError, match="connectivity"):
         _graph(_molecule(["O", "H"], edge), "bad")
+
+
+def test_independent_reload_rejects_changed_array_bytes(tmp_path) -> None:
+    frames = [
+        ReferenceFrame.from_arrays(
+            str(i), str(i), [8, 1, 1],
+            [[0, 0, 0], [1 + i * 0.1, 0, 0], [0, 2, 0]],
+            charge=0, multiplicity=1, method="geometry", source="fixture",
+            source_version="1", position_unit="bohr", electronic_temperature=0,
+        ) for i in range(3)
+    ]
+    splits = {"train": ["0"], "validation": ["1"], "test": ["2"]}
+    metadata = {
+        "purpose": "scc_initial_state_geometries",
+        "source_selection": {"version": 1},
+        "source_selection_sha256": canonical_hash({"version": 1}),
+        "splits": splits, "split_sha256": canonical_hash(splits),
+        "structure_sha256": {frame.frame_id: structure_hash(frame)
+                              for frame in frames},
+    }
+    manifest = save_reference_dataset(frames, tmp_path / "data", metadata=metadata)
+    document = json.loads(manifest.read_text())
+    metadata["array_file_sha256"] = {
+        row["frame_id"]: file_hash(manifest.parent / row["arrays"])
+        for row in document["records"]
+    }
+    document["metadata"] = metadata
+    manifest.write_text(json.dumps(document))
+    assert verify_geometry_manifest(manifest) == metadata
+    frame_path = manifest.parent / document["records"][0]["arrays"]
+    frame_path.write_bytes(frame_path.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="array file hash mismatch"):
+        verify_geometry_manifest(manifest)

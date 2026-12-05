@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
-from deepxtb.prediction import canonical_hash, structure_hash
+from deepxtb.prediction import canonical_hash, file_hash, structure_hash
 from deepxtb.reference_data import (
     ReferenceFrame,
     load_reference_dataset,
@@ -71,7 +72,9 @@ def _identity(molecule: dict, name: str) -> tuple[int, str, str]:
     return identifier, digest, smiles
 
 
-def _graph(molecule: dict, name: str) -> tuple[tuple[str, ...], tuple[tuple[float, ...], ...]]:
+def _graph(
+    molecule: dict, name: str,
+) -> tuple[tuple[str, ...], tuple[tuple[float, ...], ...]]:
     symbols = molecule["symbols"]
     bonds = molecule.get("connectivity")
     if not isinstance(bonds, list):
@@ -141,6 +144,49 @@ def _structure_fingerprint(frame: ReferenceFrame) -> tuple:
     return tuple(sorted(numbers)), tuple(sorted(pairs))
 
 
+def verify_geometry_manifest(manifest: Path) -> dict:
+    """Independently reload a pilot and recheck every stored geometry hash."""
+
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    dataset = load_reference_dataset(manifest)
+    metadata = dataset.metadata
+    if metadata.get("purpose") != "scc_initial_state_geometries":
+        raise ValueError("not an initial-state geometry cohort")
+    selection = metadata.get("source_selection")
+    if metadata.get("source_selection_sha256") != canonical_hash(selection):
+        raise ValueError("source selection identity mismatch")
+    splits = metadata.get("splits")
+    if not isinstance(splits, dict) or set(splits) != set(_PARTITIONS) or (
+        metadata.get("split_sha256") != canonical_hash(splits)
+    ):
+        raise ValueError("geometry split identity mismatch")
+    frames = {frame.frame_id: frame for frame in dataset}
+    seen_groups = {}
+    for partition, ids in splits.items():
+        for frame_id in ids:
+            frame = frames[frame_id]
+            if seen_groups.setdefault(frame.group_id, partition) != partition:
+                raise ValueError("molecule crosses geometry splits")
+    if sorted(sum(splits.values(), [])) != sorted(frames):
+        raise ValueError("geometry splits do not cover every frame")
+    hashes = {frame.frame_id: structure_hash(frame) for frame in dataset}
+    if hashes != metadata.get("structure_sha256"):
+        raise ValueError("geometry structure hash mismatch")
+    stored = metadata.get("array_file_sha256")
+    if not isinstance(stored, dict) or set(stored) != set(frames):
+        raise ValueError("geometry array hashes do not cover every frame")
+    for record in document["records"]:
+        name = record["arrays"]
+        path = (manifest.parent / name).resolve(strict=True)
+        if path.parent != manifest.parent.resolve() or (
+            file_hash(path) != stored[record["frame_id"]]
+        ):
+            raise ValueError("geometry array file hash mismatch")
+    if any(frame.energy is not None or frame.forces is not None for frame in dataset):
+        raise ValueError("geometry cohort contains reference target labels")
+    return metadata
+
+
 def import_geometry_selection(
     selection_path: Path, dataset_path: Path, names_path: Path, audit_path: Path,
     entries_path: Path, output: Path,
@@ -183,7 +229,11 @@ def import_geometry_selection(
         groups.setdefault(match[1], []).append(name)
     if set(audit) != {f"{group}-0" for group in groups}:
         raise ValueError("first-entry audit does not cover every source group")
-    counts = Counter()
+    counts = Counter({
+        "source_groups": 0, "rejected_size": 0, "rejected_elements": 0,
+        "rejected_charge": 0, "rejected_multiplicity": 0,
+        "rejected_existing_cohort": 0,
+    })
     eligible_groups = []
     excluded_graphs = {}
     for group in sorted(groups):
@@ -208,7 +258,9 @@ def import_geometry_selection(
     if len(eligible_groups) != rule["planned_molecules"]:
         raise ValueError("source audit eligible molecule count changed")
     split_groups = selection["group_splits"]
-    if set(split_groups) != set(_PARTITIONS) or any(not split_groups[p] for p in _PARTITIONS):
+    if set(split_groups) != set(_PARTITIONS) or any(
+        not split_groups[p] for p in _PARTITIONS
+    ):
         raise ValueError("all whole-molecule partitions are required")
     if set(sum((split_groups[p] for p in _PARTITIONS), [])) != set(eligible_groups):
         raise ValueError("split groups differ from eligible source molecules")
@@ -254,7 +306,9 @@ def import_geometry_selection(
             raise ValueError(f"{name}: molecular identity duplicates another group")
         graph = _graph(molecule, name)
         if group in graph_by_group and graph_by_group[group] != graph:
-            raise ValueError(f"{name}: atom order or molecular graph changes within group")
+            raise ValueError(
+                f"{name}: atom order or molecular graph changes within group"
+            )
         if group not in graph_by_group:
             for old_group, old_graph in excluded_graphs.items():
                 if _same_graph(graph, old_graph):
@@ -325,21 +379,43 @@ def import_geometry_selection(
         raise FileExistsError(output)
     output.mkdir(parents=True)
     manifest = save_reference_dataset(frames, output, metadata=metadata)
-    reloaded = load_reference_dataset(manifest)
-    if len(reloaded) != len(frames) or reloaded.metadata != metadata:
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    metadata["array_file_sha256"] = {
+        record["frame_id"]: file_hash(output / record["arrays"])
+        for record in document["records"]
+    }
+    document["metadata"] = metadata
+    temporary = output / "manifest.json.tmp"
+    temporary.write_text(json.dumps(document, indent=2, sort_keys=True,
+                                    allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(temporary, manifest)
+    if verify_geometry_manifest(manifest) != metadata:
         raise ValueError("geometry import did not reload identically")
     return manifest
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--selection", type=Path, required=True)
-    parser.add_argument("--dataset", type=Path, required=True)
-    parser.add_argument("--entry-names", type=Path, required=True)
-    parser.add_argument("--audit-entries", type=Path, required=True)
-    parser.add_argument("--selected-entries", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--selection", type=Path)
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--entry-names", type=Path)
+    parser.add_argument("--audit-entries", type=Path)
+    parser.add_argument("--selected-entries", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--verify", type=Path,
+                        help="verify an existing DATA01 pilot without source files")
     args = parser.parse_args()
+    if args.verify is not None:
+        verified = verify_geometry_manifest(args.verify)
+        print(json.dumps({"status": "PASS", "coverage": verified["coverage"],
+                          "source_audit_counts": verified["source_audit_counts"]},
+                         sort_keys=True))
+        return 0
+    if any(value is None for value in (
+        args.selection, args.dataset, args.entry_names, args.audit_entries,
+        args.selected_entries, args.output,
+    )):
+        parser.error("import requires selection, dataset, names, audit, entries and output")
     print(import_geometry_selection(
         args.selection, args.dataset, args.entry_names, args.audit_entries,
         args.selected_entries, args.output,
