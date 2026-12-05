@@ -81,7 +81,7 @@ def _normalization(frames: tuple[SupervisedStateFrame, ...]) -> list[float]:
         raise ValueError("at least one PASS training label is required")
     total = np.zeros(3, dtype=np.float64)
     for item in frames:
-        values = torch.as_tensor(item.state.values, dtype=torch.float64)
+        values = torch.from_numpy(item.state.values.copy())
         total += _block_errors(
             values, torch.zeros_like(values), item.state.shell_count,
             item.frame.atomic_numbers.size,
@@ -99,7 +99,7 @@ def _loss(
     output = model(structure)
     parameter = next(model.parameters())
     target = torch.as_tensor(
-        frame.state.values, device=parameter.device, dtype=parameter.dtype
+        frame.state.values.copy(), device=parameter.device, dtype=parameter.dtype
     )
     error = _block_errors(
         output.values, target, output.shell_count, structure.atomic_numbers.size
@@ -134,7 +134,8 @@ def _metrics(
         structure = item.frame.as_structure_input()
         output = model(structure)
         target = torch.as_tensor(
-            item.state.values, device=output.values.device, dtype=output.values.dtype
+            item.state.values.copy(), device=output.values.device,
+            dtype=output.values.dtype,
         )
         errors += _block_errors(
             output.values, target, output.shell_count, structure.atomic_numbers.size
