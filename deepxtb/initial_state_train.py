@@ -315,6 +315,7 @@ def run_training(
         "seed": seed, "epochs": epochs, "learning_rate": float(learning_rate),
         "hidden_dim": hidden_dim, "radial_centers": radial_centers,
         "batch_size": batch_size, "shuffle": shuffle,
+        "checkpoint_every": checkpoint_every,
         "normalization": scales,
     }
     contract_hash = canonical_hash(optimization_contract)
