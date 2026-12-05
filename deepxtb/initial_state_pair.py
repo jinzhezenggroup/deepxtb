@@ -307,6 +307,8 @@ def _run_identity(library_path: str | Path, native_header: str | Path) -> dict:
         raise ValueError("paired timing requires XTBLOOM_CPU_ISA=baseline")
     if not os.environ.get("SLURM_JOB_ID"):
         raise ValueError("paired timing requires a Slurm compute allocation")
+    if len(os.sched_getaffinity(0)) != 1:
+        raise ValueError("paired timing requires affinity pinned to one CPU core")
     library = Path(library_path).resolve(strict=True)
     header = Path(native_header).resolve(strict=True)
     if header.name != "xtbloom.h" or header.parent.name != "xtbloom":
