@@ -35,6 +35,11 @@ from .frozen_baseline import FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
 from .implicit import ImplicitAdjointResult, implicit_adjoint_gradients
 from .initial_state import GFN2SCCIOResult, GFN2SCCState
+from .initial_state_bundle import (
+    InitialStateBundle,
+    load_initial_state_bundle,
+    save_initial_state_bundle,
+)
 from .initial_state_model import (
     GeometricInitialStateModel,
     PredictedState,
@@ -103,6 +108,7 @@ __all__ = [
     "FrozenBaselineSnapshot",
     "HARTREE_PER_EV",
     "ImplicitAdjointResult",
+    "InitialStateBundle",
     "GFN2SCCIOResult",
     "GFN2SCCState",
     "GeometricInitialStateModel",
@@ -134,6 +140,7 @@ __all__ = [
     "correction_loss",
     "fit_atomic_energy_offsets",
     "load_radial_inference_bundle",
+    "load_initial_state_bundle",
     "load_supervised_states",
     "load_training_frame",
     "load_training_frames",
@@ -150,6 +157,7 @@ __all__ = [
     "resolve_native_library",
     "select_native_library",
     "save_radial_inference_bundle",
+    "save_initial_state_bundle",
     "save_training_frame",
     "save_reference_dataset",
     "scc_train_batch_step",

@@ -164,7 +164,7 @@ class GeometricInitialStateModel(nn.Module):
         parameter = next(self.parameters())
         z = torch.as_tensor(numbers, dtype=torch.long, device=parameter.device)
         xyz = torch.as_tensor(
-            np.asarray(structure.positions), dtype=parameter.dtype,
+            np.asarray(structure.positions).copy(), dtype=parameter.dtype,
             device=parameter.device,
         )
         # r_ij = R_j - R_i. Translation cancels before any learned operation.
