@@ -101,7 +101,10 @@ def index_supervised_states(
         retain_states=False,
     )
     dataset = load_reference_dataset(geometry_manifest)
-    if dataset_identity(geometry_manifest) != before or file_hash(label_manifest) != label_sha:
+    if (
+        dataset_identity(geometry_manifest) != before
+        or file_hash(label_manifest) != label_sha
+    ):
         raise ValueError("supervised-state inputs changed while indexing")
     frames = {frame.frame_id: frame for frame in dataset}
     passed = {row["frame_id"]: row for row in labels.records if row["status"] == "PASS"}

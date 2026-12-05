@@ -22,8 +22,8 @@ from .initial_state_bundle import (
 )
 from .initial_state_model import (
     GeometricInitialStateModel,
-    SupervisedStateDataset,
     IndexedSupervisedStateFrame,
+    SupervisedStateDataset,
     SupervisedStateFrame,
     index_supervised_states,
 )
@@ -188,7 +188,10 @@ def _load_checkpoint(target: Path, identity_sha256: str,
     latest = json.loads((target / "latest.json").read_text(encoding="utf-8"))
     if not isinstance(latest, dict) or set(latest) != {
         "format", "version", "file", "sha256", "epoch", "cursor", "updates",
-    } or latest["format"] != "deepxtb.initial_state_checkpoint" or latest["version"] != 1:
+    } or (
+        latest["format"] != "deepxtb.initial_state_checkpoint"
+        or latest["version"] != 1
+    ):
         raise ValueError("invalid initial-state checkpoint pointer")
     name = latest["file"]
     if not isinstance(name, str) or re.fullmatch(
@@ -199,7 +202,10 @@ def _load_checkpoint(target: Path, identity_sha256: str,
     if path.parent != target.resolve() or file_hash(path) != latest["sha256"]:
         raise ValueError("initial-state checkpoint hash mismatch")
     payload = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict) or payload.get("identity_sha256") != identity_sha256:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("identity_sha256") != identity_sha256
+    ):
         raise ValueError("initial-state checkpoint input/config identity mismatch")
     if any(payload.get(key) != latest[key] for key in ("epoch", "cursor", "updates")):
         raise ValueError("initial-state checkpoint position mismatch")
@@ -358,12 +364,19 @@ def run_training(
             optimizer.step()
             if any(not torch.isfinite(item).all() for item in model.parameters()):
                 raise ValueError(f"training update is invalid at epoch {epoch}")
-            if not any(not torch.equal(previous, current) for previous, current in
-                       zip(before_update, model.parameters(), strict=True)):
-                raise ValueError(f"optimizer did not update CUDA FP64 parameters at epoch {epoch}")
+            if not any(
+                not torch.equal(previous, current)
+                for previous, current in zip(
+                    before_update, model.parameters(), strict=True
+                )
+            ):
+                raise ValueError(
+                    f"optimizer did not update CUDA FP64 parameters at epoch {epoch}"
+                )
             if any(
                 state[name].device.type != "cuda" or state[name].dtype != torch.float64
-                for state in optimizer.state.values() for name in ("exp_avg", "exp_avg_sq")
+                for state in optimizer.state.values()
+                for name in ("exp_avg", "exp_avg_sq")
             ):
                 raise ValueError("Adam moments are not CUDA FP64")
             accumulated_loss += float(batch_loss.item()) * len(indices)
@@ -372,7 +385,8 @@ def run_training(
             if updates % checkpoint_every == 0 and cursor < train_count:
                 _save_checkpoint(target, {
                     "identity_sha256": contract_hash, "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(), "cpu_rng": torch.get_rng_state(),
+                    "optimizer": optimizer.state_dict(),
+                    "cpu_rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state(selected),
                     "sampler_rng": sampler.get_state(), "epoch": epoch,
                     "cursor": cursor, "updates": updates,
