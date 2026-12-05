@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from deepxtb import (
     BackendResult,
@@ -15,7 +16,8 @@ from deepxtb import (
     load_reference_dataset,
     save_reference_dataset,
 )
-from deepxtb.initial_state_model import load_supervised_states
+from deepxtb.initial_state_model import index_supervised_states, load_supervised_states
+from deepxtb.initial_state_train import _normalization, run_training
 from deepxtb.prediction import (
     canonical_hash,
     dataset_identity,
@@ -196,6 +198,54 @@ def test_supervised_reader_keeps_mixed_sizes_and_frozen_splits(exported) -> None
             == row.state.values.size
             for row in rows
         )
+
+
+def test_indexed_reader_rechecks_labels_when_used(exported) -> None:
+    geometry, output, _ = exported
+    indexed = index_supervised_states(geometry, output)
+    eager = load_supervised_states(geometry, output)
+    for partition in ("train", "validation", "test"):
+        for left, right in zip(indexed.partitions[partition],
+                               eager.partitions[partition], strict=True):
+            np.testing.assert_array_equal(left.state.values, right.state.values)
+    first = indexed.partitions["train"][0]
+    state_path = output.parent / first.row["state_file"]
+    state_path.write_bytes(state_path.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="during training"):
+        _ = first.state
+
+
+def test_indexed_normalization_matches_eager_route(exported) -> None:
+    geometry, output, _ = exported
+    eager = load_supervised_states(geometry, output)
+    indexed = index_supervised_states(geometry, output)
+    np.testing.assert_array_equal(
+        _normalization(eager.partitions["train"]),
+        _normalization(indexed.partitions["train"]),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA GPU required")
+def test_cuda_batch_resume_matches_continuous(exported, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("deepxtb.initial_state_train._require_clean_source",
+                        lambda commit: None)
+    geometry, labels, _ = exported
+    common = dict(code_commit="a" * 40, epochs=2, batch_size=3,
+                  checkpoint_every=2, hidden_dim=4, radial_centers=3,
+                  device="cuda:0", seed=19)
+    whole = run_training(geometry, labels, tmp_path / "whole", **common)
+    partial = run_training(geometry, labels, tmp_path / "resumed",
+                           stop_after_epoch=1, **common)
+    assert partial["status"] == "IN_PROGRESS"
+    resumed = run_training(geometry, labels, tmp_path / "resumed",
+                           resume=True, **common)
+    assert resumed["epochs"] == whole["epochs"]
+    assert resumed["optimizer_updates"] == whole["optimizer_updates"] == 12
+    assert resumed["metrics"] == whole["metrics"]
+    with np.load(tmp_path / "whole" / "best" / "weights.npz") as left:
+        with np.load(tmp_path / "resumed" / "best" / "weights.npz") as right:
+            for name in left.files:
+                np.testing.assert_array_equal(left[name], right[name])
 
 
 def test_native_failure_is_retained_without_a_state(tmp_path: Path) -> None:
