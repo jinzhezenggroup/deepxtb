@@ -30,9 +30,10 @@ def _figure(rows: list[dict], group: str) -> str:
          'height="430" viewBox="0 0 920 430">'),
         '<rect width="920" height="430" fill="white"/>',
         label(32, 35, 20, f"{group}: paired SCC outcomes"),
-        label(32, 58, 13, "Median over 30 same-state pairs per frame"),
+        label(32, 58, 13, "Median over up to 30 same-state pairs per frame"),
         '<line x1="55" y1="350" x2="450" y2="350" stroke="#333"/>',
         '<line x1="525" y1="350" x2="890" y2="350" stroke="#333"/>',
+        '<line x1="250" y1="110" x2="250" y2="350" stroke="#666"/>',
         label(60, 90, 15, "SCC iteration delta (learned - default)"),
         label(530, 90, 15, "End-to-end time (ms)"),
         label(530, 405, 12, "Default", "#2364aa"),
@@ -42,9 +43,11 @@ def _figure(rows: list[dict], group: str) -> str:
         y = 135 + index * 57
         delta = row["median_iteration_delta"]
         length = abs(delta or 0) * 115
+        bar_x = 250 - length if delta is not None and delta < 0 else 250
+        label_x = bar_x - 25 if delta is not None and delta < 0 else 260 + length
         parts.extend((label(55, y + 16, 12, row["frame_id"]),
-                      rectangle(250, y, length, 20, "#397c71"),
-                      label(260 + length, y + 16, 12,
+                      rectangle(bar_x, y, length, 20, "#397c71"),
+                      label(label_x, y + 16, 12,
                             f"{delta:+g}" if delta is not None else "UNAVAILABLE")))
         for route, offset, color in (
             ("default", 0, "#2364aa"), ("learned", 22, "#c15c21")
