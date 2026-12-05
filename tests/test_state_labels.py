@@ -14,6 +14,7 @@ from deepxtb import (
     GFN2SCCIOResult,
     GFN2SCCState,
     StructureInput,
+    load_initial_state_bundle,
     load_reference_dataset,
     save_reference_dataset,
 )
@@ -277,6 +278,17 @@ def test_full_batch_matches_previous_eager_update(
         for name, tensor in reference.state_dict().items():
             np.testing.assert_allclose(saved[name], tensor.cpu().numpy(),
                                        rtol=0, atol=1e-12)
+    reloaded = load_initial_state_bundle(
+        tmp_path / "new" / "best" / "manifest.json", device="cuda:0"
+    )
+    with torch.no_grad():
+        for row in eager.partitions["train"]:
+            structure = row.frame.as_structure_input()
+            np.testing.assert_allclose(
+                reference(structure).values.cpu().numpy(),
+                reloaded.model(structure).values.cpu().numpy(),
+                rtol=0, atol=1e-12,
+            )
 
 
 def test_native_failure_is_retained_without_a_state(tmp_path: Path) -> None:
