@@ -241,6 +241,32 @@ def test_sharded_export_retains_native_failures(
     assert not (manifest.parent / "state-000003.npy").exists()
 
 
+def test_sharded_export_rejects_unconverged_native_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    geometry = _geometry_manifest(tmp_path)
+    bridge = _FakeBridge(_library(tmp_path))
+    solve = bridge.gfn2_scc_state_singlepoint
+
+    def nonconverged(structure, *, request_forces):
+        result = solve(structure, request_forces=request_forces)
+        result.result.metadata["scc_converged"] = False
+        return result
+
+    monkeypatch.setattr(bridge, "gfn2_scc_state_singlepoint", nonconverged)
+    header = tmp_path / "xtbloom.h"
+    header.write_text("published fork header")
+    manifest = export_sharded_state_labels(
+        geometry, tmp_path / "sharded", bridge=bridge,
+        source_commit=_SOURCE, header_path=header, shard_size=7,
+    )
+    labels = load_state_labels(manifest, geometry)
+    assert len(labels.records) == len(bridge.calls) == 32
+    assert all(row["status"] == "FAIL" for row in labels.records)
+    assert not labels.states
+    assert not list(manifest.parent.rglob("state-*.npy"))
+
+
 def test_supervised_reader_keeps_mixed_sizes_and_frozen_splits(exported) -> None:
     geometry, output, bridge = exported
     training_set = load_supervised_states(
