@@ -1,5 +1,15 @@
 # Paired SCC initial-state evaluation protocol v1
 
+## Offline row audit
+
+Given a raw-runner directory containing `protocol.json`, `run.json`, `attempts.jsonl` and `pairs.jsonl`, independently verify every scheduled attempt and paired value and write machine-readable summaries:
+
+```bash
+python -m deepxtb.initial_state_report /path/to/raw-run --output /path/to/new-report
+```
+
+The command checks file identities, split isolation, schedule and IDs, native success fields, finite reduced-state components, and pair differences reconstructed from attempt rows. It writes `summary.json` and `final-errors.csv`; failed attempts remain in coverage and missing measurements are blank in CSV. A later #123 slice supplies plots and the interpretation report.
+
 This protocol fixes the first evaluation for [#123](https://github.com/jinzhezenggroup/deepxtb/issues/123) before collecting test results. [#121](https://github.com/jinzhezenggroup/deepxtb/issues/121) supplies the native initial-state and observation contract. [#122](https://github.com/jinzhezenggroup/deepxtb/issues/122) supplies a reloaded FP64 predictor and its split and selection provenance. The raw-runner slice records native attempts; offline schema validation, plots and final interpretation remain separate deliverables.
 
 ## Frozen cohort and comparisons
