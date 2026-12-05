@@ -10,6 +10,7 @@ import torch
 
 from deepxtb import (
     BackendResult,
+    GeometricInitialStateModel,
     GFN2SCCIOResult,
     GFN2SCCState,
     StructureInput,
@@ -17,7 +18,7 @@ from deepxtb import (
     save_reference_dataset,
 )
 from deepxtb.initial_state_model import index_supervised_states, load_supervised_states
-from deepxtb.initial_state_train import _normalization, run_training
+from deepxtb.initial_state_train import _loss, _normalization, run_training
 from deepxtb.prediction import (
     canonical_hash,
     dataset_identity,
@@ -246,6 +247,34 @@ def test_cuda_batch_resume_matches_continuous(exported, tmp_path, monkeypatch) -
         with np.load(tmp_path / "resumed" / "best" / "weights.npz") as right:
             for name in left.files:
                 np.testing.assert_array_equal(left[name], right[name])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA GPU required")
+def test_full_batch_matches_previous_eager_update(exported, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("deepxtb.initial_state_train._require_clean_source",
+                        lambda commit: None)
+    geometry, labels, _ = exported
+    eager = load_supervised_states(geometry, labels)
+    torch.manual_seed(23)
+    torch.cuda.manual_seed_all(23)
+    reference = GeometricInitialStateModel(hidden_dim=4, radial_centers=3).to("cuda:0")
+    scales = torch.as_tensor(_normalization(eager.partitions["train"]),
+                             device="cuda:0", dtype=torch.float64)
+    optimizer = torch.optim.Adam(reference.parameters(), lr=1e-3)
+    optimizer.zero_grad(set_to_none=True)
+    torch.stack([_loss(reference, item, scales)
+                 for item in eager.partitions["train"]]).mean().backward()
+    optimizer.step()
+    result = run_training(
+        geometry, labels, tmp_path / "new", code_commit="a" * 40,
+        device="cuda:0", epochs=1, batch_size=16, shuffle=False,
+        hidden_dim=4, radial_centers=3, seed=23,
+    )
+    assert result["optimizer_updates"] == 1
+    with np.load(tmp_path / "new" / "best" / "weights.npz") as saved:
+        for name, tensor in reference.state_dict().items():
+            np.testing.assert_allclose(saved[name], tensor.cpu().numpy(),
+                                       rtol=0, atol=1e-12)
 
 
 def test_native_failure_is_retained_without_a_state(tmp_path: Path) -> None:
