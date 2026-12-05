@@ -415,7 +415,9 @@ def main() -> int:
         args.selection, args.dataset, args.entry_names, args.audit_entries,
         args.selected_entries, args.output,
     )):
-        parser.error("import requires selection, dataset, names, audit, entries and output")
+        parser.error(
+            "import requires selection, dataset, names, audit, entries and output"
+        )
     print(import_geometry_selection(
         args.selection, args.dataset, args.entry_names, args.audit_entries,
         args.selected_entries, args.output,
