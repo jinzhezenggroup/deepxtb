@@ -1,16 +1,39 @@
 # Paired SCC initial-state evaluation protocol v1
 
-## Offline row audit
+## Offline verification and observed result
 
-Given a raw-runner directory containing `protocol.json`, `run.json`, `attempts.jsonl` and `pairs.jsonl`, independently verify every scheduled attempt and paired value and write machine-readable summaries:
+The raw-runner PR records each attempt and pair. To verify a copied raw directory independently and render a report, use its four files (`protocol.json`, `run.json`, `attempts.jsonl`, `pairs.jsonl`):
 
 ```bash
-python -m deepxtb.initial_state_report /path/to/raw-run --output /path/to/new-report
+python -m deepxtb.initial_state_figures /path/to/raw-run --output /path/to/new-report
 ```
 
-The command checks file identities, split isolation, schedule and IDs, native success fields, finite reduced-state components, and pair differences reconstructed from attempt rows. It writes `summary.json` and `final-errors.csv`; failed attempts remain in coverage and missing measurements are blank in CSV. A later #123 slice supplies plots and the interpretation report.
+The offline command checks the recorded SHA-256 identities, frozen split and ordered schedule, every attempt and pair ID, native success fields, finite reduced-state blocks, and all pair differences reconstructed from the attempt rows. It rejects inconsistent pair summaries even if someone has recomputed the file hashes. It writes `summary.json`, `final-errors.csv`, and a paired iteration/time SVG for each molecule. Quartiles and p95 use linear interpolation. A failed attempt remains in planned coverage; unavailable measurements appear as blank CSV values. The SVGs show medians over same-state pairs and mark unavailable values. The raw files, rather than rounded display values, determine every gate.
 
-This protocol fixes the first evaluation for [#123](https://github.com/jinzhezenggroup/deepxtb/issues/123) before collecting test results. [#121](https://github.com/jinzhezenggroup/deepxtb/issues/121) supplies the native initial-state and observation contract. [#122](https://github.com/jinzhezenggroup/deepxtb/issues/122) supplies a reloaded FP64 predictor and its split and selection provenance. The raw-runner slice records native attempts; offline schema validation, plots and final interpretation remain separate deliverables.
+The exact raw directory for this result is `/home/bywen/code/deepxtb-wip/20261205-issue123-raw/outputs/formal-0651ce7/` on n4. The offline command was run in a Slurm allocation against that directory. Its protocol digest is `af47a84d97cecfc7d2b5a2b67a60f64735d00bec56f969b6e96e733e24bf7a17`; raw attempt and pair file digests are `2df267e9088cb0a8f7bfff4f26e6f64015e0d1d08bb3f805c54acfa23c8774bd` and `bc41d431a511c5d6eda4bdb942678d957ba0dfb118c58f67b10d88f588547b24`.
+
+For the frozen formal run on n4, Slurm job 2686, DeepXTB `0651ce78c576dc1f8058ff098ffcc44cf7868bd7`, and xTBloom fork `3554cc064baed8f63b84e94d22e2c69010fa6376` (library SHA-256 `91f9bd1ef1c6d13153cb3cd60d2902cbc21828d8b25762159cc8e1b17a215410`), the offline auditor returned `PASS`: 240 scheduled measured pairs, 240 same reduced-state pairs, zero failed or different-state pairs. The tested cohort is only eight frames from two held-out molecules, ethanol and acetonitrile. The GPU FP64 predictor ran on an RTX 5090; native SCC used CPU FP64 on one pinned core. All 240 learned attempts were slower end to end. In 120 pairs the learned start saved one SCC iteration; in 120 pairs it saved none. The median time across all measured attempts was 2.723 ms (default) and 4.483 ms (learned), with p95 3.214 and 4.533 ms. These numbers support no end-to-end acceleration for this cohort.
+
+Per-frame maxima over 30 measured pairs are below. The columns are absolute energy differences in Hartree, and largest shell charge, dipole, and quadrupole component differences in e, e·bohr, and e·bohr². Each frame had 30 same-state pairs and zero failures. The predeclared gates were `1e-9 Hartree` and `1e-8` in each component's unit, with zero relative tolerance.
+
+| Molecule / frame | Energy | Shell charge | Dipole | Quadrupole | Iteration delta median | Default / learned median ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ethanol `cco-0` | 1.24e-14 | 4.60e-11 | 3.56e-11 | 3.66e-11 | -1 | 3.211 / 4.529 |
+| ethanol `cco-12` | 5.33e-15 | 6.82e-11 | 4.65e-11 | 3.42e-11 | -1 | 3.179 / 4.503 |
+| ethanol `cco-25` | 2.31e-14 | 4.42e-11 | 2.82e-11 | 2.27e-11 | 0 | 3.089 / 4.503 |
+| ethanol `cco-37` | 1.24e-14 | 1.60e-11 | 1.11e-11 | 1.62e-11 | -1 | 3.176 / 4.494 |
+| acetonitrile `cc#n-0` | 1.78e-15 | 6.30e-11 | 2.11e-11 | 2.72e-11 | 0 | 2.280 / 3.665 |
+| acetonitrile `cc#n-12` | 5.33e-15 | 9.81e-11 | 1.28e-11 | 2.51e-11 | 0 | 2.295 / 3.690 |
+| acetonitrile `cc#n-25` | 1.78e-15 | 2.54e-11 | 1.25e-11 | 5.14e-12 | -1 | 2.282 / 3.627 |
+| acetonitrile `cc#n-37` | 1.78e-15 | 9.37e-11 | 1.40e-11 | 2.44e-11 | 0 | 2.295 / 3.695 |
+
+![Ethanol paired iterations and time](figures/ethanol-pairs.svg)
+
+![Acetonitrile paired iterations and time](figures/acetonitrile-pairs.svg)
+
+The default and learned routes requested energy and the complete published reduced GFN2 v1 state, not forces or AO density. Their equivalence claim is limited to those outputs. The native API provided each attempt's first residual; per-iteration residual curves are `UNAVAILABLE`. Both oracle generation/replay diagnostics passed and remain excluded from timing aggregates. The model loading cost was measured separately; the paired interval includes prediction, transfer, native context creation and destruction, and SCC result availability. This was a pipeline check on molecules already visible in earlier project experiments, not a broad chemical generalization study.
+
+The following protocol was fixed before collecting test results for [#123](https://github.com/jinzhezenggroup/deepxtb/issues/123). [#121](https://github.com/jinzhezenggroup/deepxtb/issues/121) supplied the native initial-state and observation contract. [#122](https://github.com/jinzhezenggroup/deepxtb/issues/122) supplied the reloaded FP64 predictor and its split and selection provenance.
 
 ## Frozen cohort and comparisons
 
