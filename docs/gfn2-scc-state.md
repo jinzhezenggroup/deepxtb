@@ -43,6 +43,27 @@ the first Hamiltonian, in the native mixer's component scales. A missing API,
 incompatible state or failed SCC raises before returning a state. GPU NN
 prediction, label artifacts and speed measurements are separate work.
 
+## Experimental CUDA state I/O adapter
+
+An explicit `NativeSCCBridge(native_backend="cuda-device")` can request the
+same v1 state I/O on a fresh CUDA context. It accepts only zero-temperature
+GFN2 energy and atomic-charge calculations for the restricted molecular domain
+above; `request_forces=True` is rejected. The state input, ordered atomic
+numbers, exported state and first residual remain **host** buffers. A CUDA
+predictor therefore still transfers its packed state to the host before this
+call, and the native library uploads it to the device. This adapter is not a
+direct GPU tensor handoff.
+
+The published fork revision linked above supports only CPU state I/O. A
+CUDA-capable fork build is required for this experimental adapter; selecting
+the published CPU-only state-I/O revision or a CUDA library that rejects state
+I/O raises an error rather than running CPU SCC. Real CUDA state injection,
+CPU/CUDA final-state parity and end-to-end speed remain **not validated**
+until the fork extension and n4 Slurm evidence for [issue #143](https://github.com/jinzhezenggroup/deepxtb/issues/143)
+are published. The result metadata records `context_backend="cuda"`,
+`scc_backend="cuda"`, and `scc_state_io_memory_space="host"` when this route
+actually returns a strict result.
+
 Run the native acceptance on the selected CPU library:
 
 ```bash

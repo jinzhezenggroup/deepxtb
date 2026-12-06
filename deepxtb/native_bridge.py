@@ -1501,7 +1501,12 @@ class NativeSCCBridge(SCCBridge):
         callback_error = None
         if state_io is not None:
             options.scc_start_mode = _SCC_START_FRESH
-            fresh_context = self._create_context(backend=_BACKEND_CPU)
+            # State I/O must not inherit a previous native checkpoint or the
+            # device evaluator installed on this bridge's ordinary context.
+            state_backend = (
+                _BACKEND_CUDA if self.native_backend == "cuda-device" else _BACKEND_CPU
+            )
+            fresh_context = self._create_context(backend=state_backend)
             try:
                 status = self._compute_gfn2_scc_io(
                     fresh_context, ctypes.byref(batch), ctypes.byref(options),
@@ -1737,15 +1742,22 @@ class NativeSCCBridge(SCCBridge):
         initial_state: GFN2SCCState | None = None,
         request_forces: bool = False,
     ) -> GFN2SCCIOResult:
-        """Export a strict CPU GFN2 reduced state using a fresh native context.
+        """Export a strict GFN2 reduced state using a fresh CPU or CUDA context.
 
         Supplying a state starts the first SCC step from its packed values.
         Otherwise xTBloom uses its default initial guess.
         """
-        if self.native_backend != "cpu" or self.electronic_temperature != 0:
-            raise ValueError("GFN2 SCC state I/O requires zero-temperature CPU SCC")
+        if (
+            self.native_backend not in {"cpu", "cuda-device"}
+            or self.electronic_temperature != 0
+        ):
+            raise ValueError(
+                "GFN2 SCC state I/O requires zero-temperature CPU or CUDA-device SCC"
+            )
         if type(request_forces) is not bool:
             raise ValueError("request_forces must be a boolean")
+        if self.native_backend == "cuda-device" and request_forces:
+            raise ValueError("CUDA GFN2 SCC state I/O does not support forces")
         shell_count = _shell_count(structure)
         if initial_state is not None:
             if not isinstance(initial_state, GFN2SCCState):
@@ -1788,6 +1800,7 @@ class NativeSCCBridge(SCCBridge):
             "initial_state_source": "default" if initial_state is None else "external",
             "scc_state_version": state.state_version,
             "scc_state_sha256": state.state_sha256,
+            "scc_state_io_memory_space": "host",
         })
         return GFN2SCCIOResult(result, state, float(residual[0]))
 
