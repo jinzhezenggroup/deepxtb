@@ -113,7 +113,30 @@ iterations. Maximum observed energy and reduced-state differences were
 `5.69e-14` Hartree and `2.69e-10`, respectively. The measured prediction
 improvement did not establish end-to-end acceleration on this cohort.
 
-Job `2874` raw JSON on n4:
+The final committed runner replay used job `2886`, DeepXTB
+`17202520768b31c630118631df8942f303f7d4cd`, after a one-repeat smoke
+in job `2885`. It interleaved default, precomputed model, precomputed oracle,
+CPU PyTorch online and CPU NumPy online routes in one allocation. All 550
+measured attempts passed; 440/440 non-default comparisons passed. Default,
+CPU PyTorch online and CPU NumPy online full-path medians were **5.910,
+6.579 and 6.333 ms**. CPU NumPy prediction and native medians were **0.597
+and 5.729 ms**. The paired NumPy full-path difference was **+0.334 ms**:
+10/110 faster and 100/110 slower. CPU PyTorch was slower in 110/110 pairs.
+NumPy again saved 1–3 SCC iterations; maximum observed energy and reduced-state
+differences were `5.69e-14` Hartree and `2.69e-10`. This is the final
+post-change performance result; the earlier job `2874` is a supporting
+diagnostic.
+
+Job `2886` raw files on n4:
+`/home/bywen/code/deepxtb-wip/20261206-issue136-performance/results/final-cpu-routes-11x10/`.
+SHA-256: `protocol.json` `c0783263085c047c742444db1d211e00730c70327d1ad6e5bee4ca68ea6e5c48`,
+`attempts.jsonl` `dcd8a781d3f69aa389639068d2d352d3a2b53194bdb6becbd80371e8a1dc4a5c`,
+`comparisons.jsonl` `97dc60be4b17df940c4e4286fab17d214eff618676b650306364648467b9ce34`,
+`summary.json` `1439c70623cf817d2b898dc87823ed9d5baaab1760287a91bd06a7a10733e084`.
+The `protocol.json` records the exact command and identity; `summary.json`
+includes each frame's latency distribution.
+
+Job `2874` exploratory raw JSON on n4:
 `/home/bywen/code/deepxtb-wip/20261206-issue136-performance/results/cpu-numpy-paired-11x10.json`,
 SHA-256 `798c6efa4452536edecf949c7ef05e863d1c2e866449bf5f42c8a6e0d8c0374e`.
 Its diagnostic script is retained beside the checkout as
@@ -140,7 +163,8 @@ performance on larger molecules or new chemical classes.
 ## Reproduction and validation status
 
 The committed runner is `tools/benchmark_issue136_four_routes.py`; Slurm
-wrapper is `scripts/slurm/issue136-four-route.sbatch`. Set `EXPERIMENT_ROOT`,
+wrappers are `scripts/slurm/issue136-four-route.sbatch` and
+`scripts/slurm/issue136-cpu-routes.sbatch`. Set `EXPERIMENT_ROOT`,
 `CODE_CHECKOUT`, `LIBRARY`, `HEADER`, `OUTPUT`, `CODE_COMMIT` and `FORK_COMMIT`,
 then submit from n4 with an existing output-log directory:
 
@@ -150,6 +174,16 @@ sbatch --output="$LOG_DIR/four-route-%j.out" \
   --export=ALL,EXPERIMENT_ROOT="$EXPERIMENT_ROOT",CODE_CHECKOUT="$CODE_CHECKOUT",LIBRARY="$LIBRARY",HEADER="$HEADER",OUTPUT="$OUTPUT",CODE_COMMIT="$CODE_COMMIT",FORK_COMMIT="$FORK_COMMIT" \
   "$CODE_CHECKOUT/scripts/slurm/issue136-four-route.sbatch"
 ```
+
+Use `issue136-cpu-routes.sbatch` in the same command for the final CPU replay;
+its wrapper adds `--cpu-only` and does not request a GPU. The exact job `2886`
+environment was `EXPERIMENT_ROOT=/home/bywen/code/deepxtb-wip/20261206-issue136-training`,
+`CODE_CHECKOUT=/home/bywen/code/deepxtb-wip/20261206-issue136-performance/checkout-numpy`,
+`LIBRARY=/home/bywen/code/xtbloom-howhere7-build/3554cc0-shared-install/lib/libxtbloom.so`,
+`HEADER=/home/bywen/code/xtbloom-howhere7/include/xtbloom/xtbloom.h`,
+`OUTPUT=/home/bywen/code/deepxtb-wip/20261206-issue136-performance/results/final-cpu-routes-11x10`,
+`CODE_COMMIT=17202520768b31c630118631df8942f303f7d4cd`, and
+`FORK_COMMIT=3554cc064baed8f63b84e94d22e2c69010fa6376`.
 
 The original geometry, labels, bundle and previous diagnostics are read only;
 the wrapper refuses an existing output directory or dirty checkout. For the
@@ -165,3 +199,6 @@ failed six unrelated library-configuration fixture tests because the explicit
 missing-library overrides. After removing that environment variable, job
 `2879` passed the full ordinary suite: **484 passed, 87 skipped**. The skipped
 native/CUDA surfaces are not counted as passes.
+At `17202520768b31c630118631df8942f303f7d4cd`, job `2884` passed Ruff
+and 15 focused model and bundle tests; the full native and repository suites
+were already run on the same model code before the runner-only commit.
