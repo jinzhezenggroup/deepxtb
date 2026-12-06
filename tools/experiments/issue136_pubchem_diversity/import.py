@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+
 from deepxtb.prediction import canonical_hash, file_hash, structure_hash
 from deepxtb.reference_data import (
     ReferenceFrame,
