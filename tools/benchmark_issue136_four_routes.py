@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -43,8 +44,9 @@ def _distribution(values: list[int]) -> dict:
 
 
 def _measure(item, structure, bridge, model, route, initial, phase, repeat,
-             order, protocol_sha):
-    torch.cuda.synchronize()
+             order, protocol_sha, *, cpu_only=False):
+    if not cpu_only:
+        torch.cuda.synchronize()
     start = time.perf_counter_ns()
     prediction_ns = None
     native_ns = None
@@ -76,8 +78,11 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
         "attempt_id": f"{phase}:{item.frame.frame_id}:{repeat}:{route}",
         "protocol_sha256": protocol_sha,
         "phase": phase, "repeat": repeat, "order": order,
-        "profile": ("cpu_fp64_nn_cpu_fp64_scc" if route in online_routes[1:]
-                    else "cuda_fp64_nn_cpu_fp64_scc"),
+        "profile": (
+            "cpu_fp64_nn_cpu_fp64_scc"
+            if cpu_only or route in online_routes[1:]
+            else "cuda_fp64_nn_cpu_fp64_scc"
+        ),
         "frame_id": item.frame.frame_id, "group_id": item.frame.group_id,
         "structure_sha256": structure_hash(item.frame),
         "natom": int(structure.atomic_numbers.size),
@@ -137,7 +142,9 @@ def run(args) -> dict:
         for row in source["frames"]
     ]:
         raise ValueError("frozen frame IDs, groups or structures changed")
-    bundle = load_initial_state_bundle(args.bundle, device="cuda:0")
+    bundle = load_initial_state_bundle(
+        args.bundle, device="cpu" if args.cpu_only else "cuda:0"
+    )
     identity = bundle.manifest["training_identity"]
     if (identity["geometry_identity"] != dataset.geometry_identity
             or identity["label_manifest_sha256"] != dataset.label_manifest_sha256
@@ -145,9 +152,35 @@ def run(args) -> dict:
             or identity["label_provenance"] != dataset.provenance
             or identity["code_commit"] != source["code_commit"]
             or next(bundle.model.parameters()).dtype != torch.float64
-            or next(bundle.model.parameters()).device.type != "cuda"):
+            or next(bundle.model.parameters()).device.type
+            != ("cpu" if args.cpu_only else "cuda")):
         raise ValueError("model, split, native labels or dtype differ")
-    execution = _run_identity(args.library, args.header)
+    if args.cpu_only:
+        source_root = args.header.resolve(strict=True).parents[2]
+        source_commit = subprocess.check_output(
+            ["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True
+        ).strip()
+        execution = {
+            "native_header_source_commit": source_commit,
+            "native_library_sha256": file_hash(args.library),
+            "native_header_sha256": file_hash(args.header),
+            "cpu_affinity": sorted(os.sched_getaffinity(0)),
+            "hostname": platform.node(),
+            "slurm_job_id": os.environ["SLURM_JOB_ID"],
+            "torch_version": torch.__version__,
+            "numpy_version": np.__version__,
+            "uv_lock_sha256": file_hash(
+                Path(__file__).resolve().parents[1] / "uv.lock"
+            ),
+            "cpu_isa_env": os.environ.get("XTBLOOM_CPU_ISA"),
+            "blas_threads_env": {
+                name: os.environ.get(name) for name in (
+                    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"
+                )
+            },
+        }
+    else:
+        execution = _run_identity(args.library, args.header)
     if (execution["native_header_source_commit"] != args.fork_commit
             or execution["native_library_sha256"] != source["library_sha256"]):
         raise ValueError("fork header or native library differs")
@@ -162,8 +195,8 @@ def run(args) -> dict:
         bridge.close()
         raise ValueError("SCC settings differ from label provenance")
     model = bundle.model.eval()
-    cpu_model = None
-    if args.include_cpu_online or args.include_cpu_numpy:
+    cpu_model = model if args.cpu_only else None
+    if not args.cpu_only and (args.include_cpu_online or args.include_cpu_numpy):
         cpu_bundle = load_initial_state_bundle(args.bundle, device="cpu")
         if cpu_bundle.manifest != bundle.manifest:
             raise ValueError("CPU and CUDA bundles differ")
@@ -175,12 +208,14 @@ def run(args) -> dict:
     precompute_ns = {}
     for item in frames:
         frame_id = item.frame.frame_id
-        torch.cuda.synchronize()
+        if not args.cpu_only:
+            torch.cuda.synchronize()
         start = time.perf_counter_ns()
         precomputed[frame_id] = model.predict(structures[frame_id])
-        torch.cuda.synchronize()
+        if not args.cpu_only:
+            torch.cuda.synchronize()
         precompute_ns[frame_id] = time.perf_counter_ns() - start
-        if cpu_model is not None:
+        if cpu_model is not None and not args.cpu_only:
             cpu_state = cpu_model.predict(structures[frame_id])
             if not np.allclose(cpu_state.values, precomputed[frame_id].values,
                                rtol=0, atol=1e-10):
@@ -190,10 +225,16 @@ def run(args) -> dict:
                 if not np.allclose(numpy_state.values, cpu_state.values,
                                    rtol=0, atol=1e-10):
                     raise ValueError("NumPy and Torch FP64 states differ")
-    routes = ROUTES
-    if args.include_cpu_online:
+        elif args.cpu_only:
+            numpy_state = cpu_model.predict_cpu_numpy(structures[frame_id])
+            if not np.allclose(numpy_state.values, precomputed[frame_id].values,
+                               rtol=0, atol=1e-10):
+                raise ValueError("NumPy and Torch FP64 states differ")
+    routes = (("default", "precomputed_model", "converged_diagnostic")
+              if args.cpu_only else ROUTES)
+    if args.include_cpu_online or args.cpu_only:
         routes += ("cpu_online_model",)
-    if args.include_cpu_numpy:
+    if args.include_cpu_numpy or args.cpu_only:
         routes += ("cpu_numpy_model",)
     schedule = [
         {"phase": phase, "frame_id": item.frame.frame_id, "repeat": repeat,
@@ -204,7 +245,7 @@ def run(args) -> dict:
         for repeat in range(count)
     ]
     protocol = {
-        "format": "deepxtb.issue136.four_route_benchmark", "version": 1,
+        "format": "deepxtb.issue136.staged_scc_benchmark", "version": 1,
         "status": "diagnostic_only", "code_commit": args.code_commit,
         "fork_commit": args.fork_commit,
         "reference_protocol_sha256": file_hash(args.reference_protocol),
@@ -219,13 +260,15 @@ def run(args) -> dict:
         "scc_settings": bridge.calculation_settings.as_dict(),
         "frame_ids": [item.frame.frame_id for item in frames],
         "schedule": schedule,
+        "cpu_only": args.cpu_only,
         "cpu_online_diagnostic": cpu_model is not None,
-        "cpu_numpy_diagnostic": args.include_cpu_numpy,
+        "cpu_numpy_diagnostic": args.include_cpu_numpy or args.cpu_only,
         "tolerances": {"energy_abs_hartree": ENERGY_ATOL,
                        "state_component_abs": STATE_ATOL, "relative": 0},
         "timing": {
-            "clock": "perf_counter_ns", "cuda_sync_before_each_attempt": True,
-            "cuda_sync_after_cuda_online_prediction": True,
+            "clock": "perf_counter_ns",
+            "cuda_sync_before_each_attempt": not args.cpu_only,
+            "cuda_sync_after_cuda_online_prediction": not args.cpu_only,
             "model_load_and_precomputation_excluded": True,
             "native_ns": (
                 "bridge call including Python validation, fresh context and teardown"
@@ -268,6 +311,7 @@ def run(args) -> dict:
                         else model,
                         route, initial,
                         scheduled["phase"], scheduled["repeat"], order, digest,
+                        cpu_only=args.cpu_only,
                     )
                     if (route == "online_model" and row["attempt_status"] == "PASS"
                             and row["initial_state_sha256"]
@@ -376,6 +420,7 @@ def main() -> int:
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--include-cpu-online", action="store_true")
     parser.add_argument("--include-cpu-numpy", action="store_true")
+    parser.add_argument("--cpu-only", action="store_true")
     args = parser.parse_args()
     if args.warmups < 1 or args.repeats < 1:
         parser.error("warmups and repeats must be positive")
