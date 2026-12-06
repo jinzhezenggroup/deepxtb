@@ -86,9 +86,15 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
         "wall_ns": wall_ns,
         "attempt_status": status, "failure_stage": stage if failure else None,
         "reason": failure,
-        "native_status": None if result is None else result.result.metadata["scc_status"],
-        "scc_converged": False if result is None else result.result.metadata["scc_converged"],
-        "scc_iterations": None if result is None else result.result.metadata["scc_iterations"],
+        "native_status": (
+            None if result is None else result.result.metadata["scc_status"]
+        ),
+        "scc_converged": (
+            False if result is None else result.result.metadata["scc_converged"]
+        ),
+        "scc_iterations": (
+            None if result is None else result.result.metadata["scc_iterations"]
+        ),
         "first_residual_rms": None if result is None else result.first_residual_rms,
         "energy_hartree": None if result is None else result.result.energy,
         "final_state": None if result is None else result.state.values.tolist(),
@@ -160,7 +166,9 @@ def run(args) -> dict:
         if cpu_bundle.manifest != bundle.manifest:
             raise ValueError("CPU and CUDA bundles differ")
         cpu_model = cpu_bundle.model.eval()
-    structures = {item.frame.frame_id: item.frame.as_structure_input() for item in frames}
+    structures = {
+        item.frame.frame_id: item.frame.as_structure_input() for item in frames
+    }
     precomputed = {}
     precompute_ns = {}
     for item in frames:
@@ -207,8 +215,13 @@ def run(args) -> dict:
             "clock": "perf_counter_ns", "cuda_sync_before_each_attempt": True,
             "cuda_sync_after_cuda_online_prediction": True,
             "model_load_and_precomputation_excluded": True,
-            "native_ns": "bridge call including Python validation, fresh context and teardown",
-            "prediction_ns": "online predict through state construction; CUDA route also synchronizes",
+            "native_ns": (
+                "bridge call including Python validation, fresh context and teardown"
+            ),
+            "prediction_ns": (
+                "online predict through state construction; "
+                "CUDA route also synchronizes"
+            ),
             "wall_ns": "after pre-sync through returned owned native result",
             "converged_route": "diagnostic_only_excluded_from_speedup_claim",
             "request_forces": False,
@@ -229,9 +242,11 @@ def run(args) -> dict:
                 frame_id = item.frame.frame_id
                 observed = {}
                 for order, route in enumerate(scheduled["routes"]):
-                    initial = (None if route in ("default", "online_model")
-                               else precomputed[frame_id] if route == "precomputed_model"
-                               else item.state)
+                    initial = (
+                        None if route in ("default", "online_model", "cpu_online_model")
+                        else precomputed[frame_id] if route == "precomputed_model"
+                        else item.state
+                    )
                     row = _measure(
                         item, structures[frame_id], bridge,
                         cpu_model if route == "cpu_online_model" else model,
@@ -242,11 +257,15 @@ def run(args) -> dict:
                             and row["initial_state_sha256"]
                             != precomputed[frame_id].state_sha256):
                         row["attempt_status"] = "FAIL"
-                        row["reason"] = "online prediction differs from precomputed state"
+                        row["reason"] = (
+                            "online prediction differs from precomputed state"
+                        )
                         row["failure_stage"] = "prediction_identity"
                     observed[route] = row
                     rows.append(row)
-                    stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+                    stream.write(
+                        json.dumps(row, sort_keys=True, allow_nan=False) + "\n"
+                    )
                     stream.flush()
                 if scheduled["phase"] == "measured":
                     for route in routes[1:]:
@@ -271,8 +290,10 @@ def run(args) -> dict:
     measured = [row for row in rows if row["phase"] == "measured"]
     summary = {
         route: {
-            "coverage": {status: sum(row["attempt_status"] == status for row in selected)
-                         for status in ("PASS", "FAIL")},
+            "coverage": {
+                status: sum(row["attempt_status"] == status for row in selected)
+                for status in ("PASS", "FAIL")
+            },
             "iterations": sorted({row["scc_iterations"] for row in selected
                                   if row["attempt_status"] == "PASS"}),
             "wall": _distribution([row["wall_ns"] for row in selected]),
@@ -316,9 +337,10 @@ def run(args) -> dict:
         "attempts_sha256": file_hash(args.output / "attempts.jsonl"),
         "comparisons_sha256": file_hash(args.output / "comparisons.jsonl"),
         "precomputation_ns_by_frame": precompute_ns,
-        "comparison_counts": {status: sum(row["comparison_status"] == status
-                                          for row in comparisons)
-                              for status in ("same_final_state", "different_final_state", "FAIL")},
+        "comparison_counts": {
+            status: sum(row["comparison_status"] == status for row in comparisons)
+            for status in ("same_final_state", "different_final_state", "FAIL")
+        },
         "summary": summary, "by_frame": by_frame,
     }
     (args.output / "summary.json").write_text(
