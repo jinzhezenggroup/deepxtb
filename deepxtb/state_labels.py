@@ -225,8 +225,9 @@ def load_state_labels(
     manifest: str | Path, geometry_manifest: str | Path, *,
     expected_library_sha256: str | None = None,
     expected_source_commit: str | None = None,
+    retain_states: bool = True,
 ) -> StateLabels:
-    """Verify the source cohort and every successful label before returning any."""
+    """Verify every label; optionally discard arrays after validation."""
     path = Path(manifest)
     document = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict) or document.get("format") != _FORMAT:
@@ -310,7 +311,8 @@ def load_state_labels(
         _native_metadata(row["native"], settings, state, exact=True)
         _finite(row["energy_hartree"], "energy_hartree")
         _finite(row["first_residual_rms"], "first_residual_rms", nonnegative=True)
-        states[frame.frame_id] = state
+        if retain_states:
+            states[frame.frame_id] = state
     if document.get("coverage") != _coverage(records):
         raise ValueError("state-label coverage mismatch")
     return StateLabels(tuple(records), states, splits, provenance)

@@ -16,8 +16,9 @@ feed scalar weights; weighted relative vectors and dyads produce dipoles and
 quadrupoles that transform with rigid rotations. The model has O(natom²)
 pairwise work and has not been validated for large molecules.
 
-Training reads the complete planned label manifest. Only strict `PASS` labels
-enter optimization, while `FAIL` rows and counts remain in the output report.
+Training verifies the complete planned label manifest before fitting, then keeps
+only geometry and row metadata resident. It reloads and hashes each strict
+`PASS` state when needed. `FAIL` rows and counts remain in the output report.
 The train, validation and test partitions remain whole-molecule disjoint.
 The three squared-error blocks are shell charge, dipole Euclidean norm and
 quadrupole Frobenius norm. Off-diagonal quadrupole entries receive weight two.
@@ -25,6 +26,14 @@ Each block is divided by its RMS scale fitted on **training labels only**
 (floor `1e-8` in its physical unit), then the three normalized losses are
 averaged. Validation selects the best epoch. The test partition is scored once
 after selection and is not used for tuning.
+
+The training loop samples whole frames with a seeded CPU sampler. A batch may
+contain different atom counts: the model forwards one frame at a time, averages
+their normalized losses, and performs one CUDA FP64 Adam update. This avoids
+padding and keeps the autograd graph bounded by `--batch-size`. The old 16-frame
+training loss is reproduced with `--batch-size 16 --no-shuffle`; the indexed
+loader uses the same block normalization as the eager loader. A different batch
+size changes the optimization trajectory and is bound to the checkpoint.
 
 ## GPU training and artifact
 
@@ -36,6 +45,7 @@ uv run --locked --no-sync python -m deepxtb.initial_state_train \
   GEOMETRY/manifest.json LABELS/manifest.json \
   --output OUTPUT --code-commit "$(git rev-parse HEAD)" \
   --device cuda:0 --epochs 100 --seed 17 \
+  --batch-size 16 --checkpoint-every 100 \
   --expected-library-sha256 LIBRARY_SHA256 \
   --expected-source-commit XTBLOOM_SOURCE_COMMIT
 ```
@@ -46,6 +56,24 @@ records geometry and label identities, frozen split hash, label provenance,
 training-only scales, code commit, seed, optimization, lockfile hash, Python,
 host and observed GPU/runtime identity. The bundle loader validates all tensor names, shapes, dtype,
 finiteness and file hashes without `torch.load` or pickle.
+
+The run also writes `latest.json` and immutable checkpoint files. The pointer
+is replaced atomically after a complete checkpoint is published and includes
+its SHA-256. Checkpoints contain model, Adam state, CPU/CUDA RNG states,
+sampler state and permutation, current epoch/cursor/update count, history and
+best validation state. Resume with the same arguments and output directory plus
+`--resume`. The code commit, geometry and label manifest identities, split,
+native provenance, lockfile, scales and optimization settings must match.
+The checkpoint uses `torch.load(weights_only=True)` for trusted locally
+generated state; do not load an untrusted checkpoint. A forced interruption
+after an epoch can be rehearsed with `--stop-after-epoch N`. A crash between
+checkpoints replays work after the last published pointer. The held-out test
+partition is read only after best-validation selection.
+
+`execution` reports actual optimizer updates, CUDA FP64 model/gradient/moment
+checks, GPU name, elapsed training time, frame throughput and peak allocated
+CUDA memory. These measurements are specific to the actual input and device;
+the 32-frame fixture does not size a 10,000-frame run.
 
 For a new unlabeled structure, write a JSON object containing
 `atomic_numbers`, `positions_bohr`, `charge` and `multiplicity`, then run:
@@ -68,3 +96,7 @@ Offline state error is distinct from SCC acceleration. Default SAD-state
 error is `UNAVAILABLE` because the pinned native API does not export the
 pre-SCC default state. Native convergence, same-state checks and end-to-end
 timing belong to [the paired evaluation protocol](learned-scc-initial-state-evaluation.md).
+
+The measured 1,090-frame CUDA FP64 pilot, epoch-boundary restart comparison,
+held-out block errors and resource extrapolation for Issue #136 are recorded
+in [the pilot report](issue136-gpu-pilot.md).

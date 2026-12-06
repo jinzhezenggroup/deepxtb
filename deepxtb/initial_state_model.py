@@ -53,6 +53,82 @@ class SupervisedStateDataset:
     label_manifest_sha256: str
 
 
+@dataclass(frozen=True)
+class IndexedSupervisedStateFrame:
+    """A verified manifest row whose state array is read only when requested."""
+
+    frame: ReferenceFrame
+    row: dict
+    partition: str
+    label_directory: Path
+
+    @property
+    def state(self) -> GFN2SCCState:
+        source = (self.label_directory / self.row["state_file"]).resolve(strict=True)
+        if source.parent != self.label_directory.resolve():
+            raise ValueError("state label must remain inside its manifest directory")
+        if file_hash(source) != self.row["file_sha256"]:
+            raise ValueError("state-label file hash mismatch during training")
+        with source.open("rb") as stream:
+            values = np.load(stream, allow_pickle=False)
+        if values.dtype != np.dtype("<f8") or values.ndim != 1:
+            raise ValueError("state-label array must use packed binary64 values")
+        state = GFN2SCCState(self.frame.as_structure_input(), values)
+        if state.state_sha256 != self.row["state_sha256"]:
+            raise ValueError("state-label packed identity changed during training")
+        return state
+
+
+def index_supervised_states(
+    geometry_manifest: str | Path,
+    label_manifest: str | Path,
+    *,
+    expected_library_sha256: str | None = None,
+    expected_source_commit: str | None = None,
+) -> SupervisedStateDataset:
+    """Validate all labels once, then retain only paths and frozen geometry rows.
+
+    The resident data contain geometry and manifest metadata, not label arrays.
+    Every later label access rechecks its file and packed-state hashes.
+    """
+
+    before = dataset_identity(geometry_manifest)
+    label_sha = file_hash(label_manifest)
+    labels = load_state_labels(
+        label_manifest, geometry_manifest,
+        expected_library_sha256=expected_library_sha256,
+        expected_source_commit=expected_source_commit,
+        retain_states=False,
+    )
+    dataset = load_reference_dataset(geometry_manifest)
+    if (
+        dataset_identity(geometry_manifest) != before
+        or file_hash(label_manifest) != label_sha
+    ):
+        raise ValueError("supervised-state inputs changed while indexing")
+    frames = {frame.frame_id: frame for frame in dataset}
+    passed = {row["frame_id"]: row for row in labels.records if row["status"] == "PASS"}
+    partitions = {
+        part: tuple(
+            IndexedSupervisedStateFrame(
+                frames[frame_id], passed[frame_id], part, Path(label_manifest).parent,
+            )
+            for frame_id in ids if frame_id in passed
+        )
+        for part, ids in labels.splits.items()
+    }
+    coverage = {
+        part: {"planned": len(ids), "passed": len(partitions[part]),
+               "failed": len(ids) - len(partitions[part])}
+        for part, ids in labels.splits.items()
+    }
+    return SupervisedStateDataset(
+        partitions=partitions, records=labels.records, coverage=coverage,
+        splits=labels.splits, provenance=labels.provenance,
+        geometry_identity=before, label_manifest_sha256=label_sha,
+    )
+
+
 def load_supervised_states(
     geometry_manifest: str | Path,
     label_manifest: str | Path,
