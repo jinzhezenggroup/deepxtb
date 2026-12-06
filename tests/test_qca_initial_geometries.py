@@ -7,11 +7,41 @@ import pytest
 from deepxtb.prediction import canonical_hash, file_hash, structure_hash
 from deepxtb.reference_data import ReferenceFrame, save_reference_dataset
 from tools.import_qca_initial_geometries import (
+    _balanced_expansion_splits,
     _graph,
     _same_graph,
     _structure_fingerprint,
     verify_geometry_manifest,
 )
+
+
+def test_balanced_expansion_preserves_old_holdouts_and_covers_large_sizes() -> None:
+    previous = {
+        "train": [f"small-{i}" for i in range(87)],
+        "validation": [f"small-{i}" for i in range(87, 98)],
+        "test": [f"small-{i}" for i in range(98, 109)],
+    }
+    sizes = {group: 12 for groups in previous.values() for group in groups}
+    for size, count in [(15, 25), (16, 25), (17, 12), (18, 13),
+                        (19, 11), (20, 4), (21, 4), (22, 2)]:
+        sizes.update({f"large-{size}-{i}": size for i in range(count)})
+    result = _balanced_expansion_splits(previous, list(sizes), sizes, "fixed-seed")
+    assert result == _balanced_expansion_splits(previous, list(reversed(sizes)), sizes,
+                                                "fixed-seed")
+    assert [len(result[part]) for part in ("train", "validation", "test")] == [
+        161, 22, 22,
+    ]
+    assert set(sum(result.values(), [])) == set(sizes)
+    assert len(sum(result.values(), [])) == len(sizes)
+    for part in ("validation", "test"):
+        assert set(previous[part]) <= set(result[part])
+        large = [sizes[group] for group in result[part] if group.startswith("large-")]
+        assert (sum(15 <= size <= 16 for size in large),
+                sum(17 <= size <= 18 for size in large),
+                sum(19 <= size <= 22 for size in large)) == (6, 3, 2)
+    sizes["large-22-0"] = 23
+    with pytest.raises(ValueError, match="size cohorts changed"):
+        _balanced_expansion_splits(previous, list(sizes), sizes, "fixed-seed")
 
 
 def _molecule(symbols, edges):

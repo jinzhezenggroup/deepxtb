@@ -130,3 +130,24 @@ set and the combined selected-entry SHA-256 before writing output. Run the impor
 `--selection reference_sets/spice_des_initial_pilot_v1/source_10250.json`
 and the same dataset, entry-name and first-entry audit responses as the pilot.
 Use `--verify` on the resulting DATA01 manifest before native labeling.
+
+## Size-balanced 10,250-frame correction
+
+`source_10250_balanced.json` is a separate, predeclared split over the same
+205 molecule groups and 10,250 geometries. The original 11 validation and 11
+test molecules stay in their respective partitions for comparison with the
+earlier experiment. From the 96 newly added 15–22 atom groups, a fixed SHA-256
+seed assigns 11 additional groups to validation and 11 to test: each gets six
+15–16 atom groups, three 17–18 atom groups, and two 19–22 atom groups. The
+remaining 74 new groups enter training. This yields 161/22/22 molecule groups
+and 8,050/1,100/1,100 frames. The split is chosen from source molecular
+identity and atom count, without consulting labels, model errors or SCC timing.
+
+The balanced selection pins `source_10250.json` by SHA-256 and uses the same
+QCArchive responses and 50 conformers per group. It has its own geometry,
+native-label and training identities. The 10,250-frame model trained with the
+old split has already seen these added holdout molecules; evaluating it on the
+new split would leak training identities. A new model must be trained from
+scratch, using only the new training partition for normalization and model
+selection. Report results by atom-size stratum as well as over the complete
+held-out partition. The old split remains an immutable comparison artifact.
