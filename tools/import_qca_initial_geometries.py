@@ -245,7 +245,8 @@ def import_geometry_selection(
     if rule["split_rule"] not in (
         "sort SHA256(seed:group_id), then 87/11/11",
         "retain-pilot-validation-test; all-extra-groups-train; sha256-within-partition",
-        "retain-pilot-holdouts; stratified-extra-11-per-holdout; sha256-within-partition",
+        "retain-pilot-holdouts; stratified-extra-11-per-holdout; "
+        "sha256-within-partition",
     ):
         raise ValueError("unsupported frozen split rule")
     dataset = _read_pinned(dataset_path, source["dataset_response_sha256"])
