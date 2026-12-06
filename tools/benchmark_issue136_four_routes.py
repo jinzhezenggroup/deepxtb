@@ -48,11 +48,13 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
     start = time.perf_counter_ns()
     prediction_ns = None
     native_ns = None
-    stage = "prediction" if route in ("online_model", "cpu_online_model") else "native"
+    online_routes = ("online_model", "cpu_online_model", "cpu_numpy_model")
+    stage = "prediction" if route in online_routes else "native"
     result = None
     try:
-        if route in ("online_model", "cpu_online_model"):
-            initial = model.predict(structure)
+        if route in online_routes:
+            initial = (model.predict_cpu_numpy(structure)
+                       if route == "cpu_numpy_model" else model.predict(structure))
             if route == "online_model":
                 torch.cuda.synchronize()
             prediction_ns = time.perf_counter_ns() - start
@@ -74,7 +76,7 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
         "attempt_id": f"{phase}:{item.frame.frame_id}:{repeat}:{route}",
         "protocol_sha256": protocol_sha,
         "phase": phase, "repeat": repeat, "order": order,
-        "profile": ("cpu_fp64_nn_cpu_fp64_scc" if route == "cpu_online_model"
+        "profile": ("cpu_fp64_nn_cpu_fp64_scc" if route in online_routes[1:]
                     else "cuda_fp64_nn_cpu_fp64_scc"),
         "frame_id": item.frame.frame_id, "group_id": item.frame.group_id,
         "structure_sha256": structure_hash(item.frame),
@@ -161,7 +163,7 @@ def run(args) -> dict:
         raise ValueError("SCC settings differ from label provenance")
     model = bundle.model.eval()
     cpu_model = None
-    if args.include_cpu_online:
+    if args.include_cpu_online or args.include_cpu_numpy:
         cpu_bundle = load_initial_state_bundle(args.bundle, device="cpu")
         if cpu_bundle.manifest != bundle.manifest:
             raise ValueError("CPU and CUDA bundles differ")
@@ -183,7 +185,16 @@ def run(args) -> dict:
             if not np.allclose(cpu_state.values, precomputed[frame_id].values,
                                rtol=0, atol=1e-10):
                 raise ValueError("CPU and CUDA FP64 predicted states differ")
-    routes = ROUTES + (("cpu_online_model",) if cpu_model is not None else ())
+            if args.include_cpu_numpy:
+                numpy_state = cpu_model.predict_cpu_numpy(structures[frame_id])
+                if not np.allclose(numpy_state.values, cpu_state.values,
+                                   rtol=0, atol=1e-10):
+                    raise ValueError("NumPy and Torch FP64 states differ")
+    routes = ROUTES
+    if args.include_cpu_online:
+        routes += ("cpu_online_model",)
+    if args.include_cpu_numpy:
+        routes += ("cpu_numpy_model",)
     schedule = [
         {"phase": phase, "frame_id": item.frame.frame_id, "repeat": repeat,
          "routes": list(routes[(index + repeat) % len(routes):]
@@ -209,6 +220,7 @@ def run(args) -> dict:
         "frame_ids": [item.frame.frame_id for item in frames],
         "schedule": schedule,
         "cpu_online_diagnostic": cpu_model is not None,
+        "cpu_numpy_diagnostic": args.include_cpu_numpy,
         "tolerances": {"energy_abs_hartree": ENERGY_ATOL,
                        "state_component_abs": STATE_ATOL, "relative": 0},
         "timing": {
@@ -243,13 +255,17 @@ def run(args) -> dict:
                 observed = {}
                 for order, route in enumerate(scheduled["routes"]):
                     initial = (
-                        None if route in ("default", "online_model", "cpu_online_model")
+                        None if route in (
+                            "default", "online_model", "cpu_online_model",
+                            "cpu_numpy_model",
+                        )
                         else precomputed[frame_id] if route == "precomputed_model"
                         else item.state
                     )
                     row = _measure(
                         item, structures[frame_id], bridge,
-                        cpu_model if route == "cpu_online_model" else model,
+                        cpu_model if route in ("cpu_online_model", "cpu_numpy_model")
+                        else model,
                         route, initial,
                         scheduled["phase"], scheduled["repeat"], order, digest,
                     )
@@ -359,6 +375,7 @@ def main() -> int:
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--include-cpu-online", action="store_true")
+    parser.add_argument("--include-cpu-numpy", action="store_true")
     args = parser.parse_args()
     if args.warmups < 1 or args.repeats < 1:
         parser.error("warmups and repeats must be positive")

@@ -39,6 +39,27 @@ def test_prediction_is_finite_constrained_and_native_compatible() -> None:
         model(structure).to_native(shifted)
 
 
+def test_cpu_numpy_prediction_matches_torch_fp64() -> None:
+    model = GeometricInitialStateModel(hidden_dim=8, radial_centers=5).eval()
+    structure = water()
+    rotated = StructureInput(
+        structure.atomic_numbers,
+        structure.positions @ np.array([[0.0, -1.0, 0.0],
+                                        [1.0, 0.0, 0.0],
+                                        [0.0, 0.0, 1.0]]).T,
+    )
+    for candidate in (structure, rotated):
+        reference = model.predict(candidate)
+        numpy_result = model.predict_cpu_numpy(candidate)
+        np.testing.assert_allclose(
+            numpy_result.values, reference.values, atol=1e-10, rtol=0
+        )
+        assert numpy_result.coordinate_sha256 == reference.coordinate_sha256
+    model.train()
+    with pytest.raises(ValueError, match="eval-mode CPU FP64"):
+        model.predict_cpu_numpy(structure)
+
+
 def test_translation_does_not_change_the_state() -> None:
     structure = water()
     model = GeometricInitialStateModel(hidden_dim=8, radial_centers=5)

@@ -281,3 +281,71 @@ class GeometricInitialStateModel(nn.Module):
         """Create a geometry-bound native state from a single new structure."""
 
         return self(structure).to_native(structure)
+
+    def predict_cpu_numpy(self, structure: StructureInput) -> GFN2SCCState:
+        """Evaluate the same frozen FP64 model with small-molecule NumPy kernels.
+
+        This inference-only path reads current CPU weights on every call, so a
+        later optimizer update cannot leave an obsolete weight cache behind.
+        """
+
+        parameter = next(self.parameters())
+        if (
+            self.training or parameter.device.type != "cpu"
+            or parameter.dtype != torch.float64
+        ):
+            raise ValueError("NumPy prediction requires an eval-mode CPU FP64 model")
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be StructureInput")
+        if structure.charge != 0 or structure.multiplicity != 1:
+            raise ValueError("initial-state predictor requires a neutral singlet")
+        numbers = [int(z) for z in structure.atomic_numbers]
+        if any(z not in _SHELLS for z in numbers):
+            raise ValueError("initial-state predictor supports only H/C/N/O")
+
+        def linear(values: np.ndarray, layer: nn.Linear) -> np.ndarray:
+            return (
+                values @ layer.weight.detach().numpy().T
+                + layer.bias.detach().numpy()
+            )
+
+        def silu(values: np.ndarray) -> np.ndarray:
+            with np.errstate(over="ignore"):
+                return values / (1.0 + np.exp(-values))
+
+        natom = len(numbers)
+        xyz = np.asarray(structure.positions, dtype=np.float64)
+        displacement = xyz[None, :, :] - xyz[:, None, :]
+        distance = np.sqrt(np.sum(displacement * displacement, axis=-1) + 1e-24)
+        centers = self.centers.detach().numpy()
+        radial = np.exp(-np.square((distance[..., None] - centers) / 1.5))
+        embedding = self.embedding.weight.detach().numpy()[numbers]
+        pair = np.concatenate((
+            np.broadcast_to(embedding[:, None, :], (natom, natom, self.hidden_dim)),
+            np.broadcast_to(embedding[None, :, :], (natom, natom, self.hidden_dim)),
+            radial,
+        ), axis=-1)
+        mask = ~np.eye(natom, dtype=bool)
+        messages = linear(silu(linear(pair, self.message[0])), self.message[2])
+        context = np.sum(messages * mask[..., None], axis=1) / max(natom - 1, 1)
+        atoms = linear(
+            silu(linear(
+                np.concatenate((embedding, context), axis=-1), self.atom_head[0]
+            )),
+            self.atom_head[2],
+        )
+        charges = np.concatenate(tuple(
+            atoms[i, :_SHELLS[number]] for i, number in enumerate(numbers)
+        ))
+        charges = charges - np.mean(charges)
+        coefficients = linear(silu(linear(pair, self.pair_head[0])), self.pair_head[2])
+        coefficients *= mask[..., None]
+        dipoles = np.einsum("ij,ijc->ic", coefficients[..., 0], displacement)
+        dyad = displacement[..., :, None] * displacement[..., None, :]
+        quadrupoles = np.einsum("ij,ijcd->icd", coefficients[..., 1], dyad)
+        quadrupoles += atoms[:, 2, None, None] * np.eye(3)
+        six = quadrupoles[:, (0, 0, 1, 0, 1, 2), (0, 1, 1, 2, 2, 2)]
+        values = np.concatenate((charges, dipoles.ravel(), six.ravel()))
+        if not np.isfinite(values).all():
+            raise ValueError("initial-state prediction is non-finite")
+        return GFN2SCCState(structure, values)
