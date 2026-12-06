@@ -439,8 +439,13 @@ def import_geometry_selection(
         seen_distance_fingerprints.add(fingerprint)
         size_counts[str(len(symbols))] += 1
         element_frame_counts.update(set(symbols))
-        stratum = ("3-9" if len(symbols) <= 9 else
-                   "10-12" if len(symbols) <= 12 else "13-14")
+        stratum = (
+            "3-9" if len(symbols) <= 9 else
+            "10-12" if len(symbols) <= 12 else
+            "13-14" if len(symbols) <= 14 else
+            "15-16" if len(symbols) <= 16 else
+            "17-18" if len(symbols) <= 18 else "19-22"
+        )
         strata[partition_by_group[group]][stratum] += 1
         frames.append(frame)
     splits = {part: [frame.frame_id for frame in frames
