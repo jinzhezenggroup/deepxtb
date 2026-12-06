@@ -136,12 +136,15 @@ Use `--verify` on the resulting DATA01 manifest before native labeling.
 `source_10250_balanced.json` is a separate, predeclared split over the same
 205 molecule groups and 10,250 geometries. The original 11 validation and 11
 test molecules stay in their respective partitions for comparison with the
-earlier experiment. From the 96 newly added 15–22 atom groups, a fixed SHA-256
-seed assigns 11 additional groups to validation and 11 to test: each gets six
-15–16 atom groups, three 17–18 atom groups, and two 19–22 atom groups. The
-remaining 74 new groups enter training. This yields 161/22/22 molecule groups
-and 8,050/1,100/1,100 frames. The split is chosen from source molecular
-identity and atom count, without consulting labels, model errors or SCC timing.
+earlier experiment. A fixed SHA-256 seed assigns nine more small molecules
+from the former training partition and 20 of the new 15–22 atom molecules to
+each holdout. Exact atom-count quotas include one 22-atom test molecule and
+one 22-atom training molecule. Only two such groups exist, so validation has
+no 22-atom molecule; report that limitation explicitly. The new partition
+contains 125/40/40 molecule groups and 6,250/2,000/2,000 frames. Its six
+declared size strata (3–9, 10–12, 13–14, 15–16, 17–18, 19–22 atoms) have
+similar train and test proportions. The split uses source molecular identity
+and atom count only, without consulting labels, model errors or SCC timing.
 
 The balanced selection pins `source_10250.json` by SHA-256 and uses the same
 QCArchive responses and 50 conformers per group. It has its own geometry,
@@ -151,3 +154,8 @@ new split would leak training identities. A new model must be trained from
 scratch, using only the new training partition for normalization and model
 selection. Report results by atom-size stratum as well as over the complete
 held-out partition. The old split remains an immutable comparison artifact.
+An earlier coarse balanced candidate selected 161/22/22 groups but left
+18-, 20-, 21- and 22-atom test molecules absent; its short training attempt
+was canceled before selection or test. It must not be reported as size-wide
+validation. The source selection SHA-256 for that canceled candidate was
+`7507fb9621c10ec58b073d45f767c6654e43cebc643d9b2dd9832e80950ddbe5`.

@@ -8,11 +8,50 @@ from deepxtb.prediction import canonical_hash, file_hash, structure_hash
 from deepxtb.reference_data import ReferenceFrame, save_reference_dataset
 from tools.import_qca_initial_geometries import (
     _balanced_expansion_splits,
+    _fine_balanced_expansion_splits,
     _graph,
     _same_graph,
     _structure_fingerprint,
     verify_geometry_manifest,
 )
+
+
+def test_fine_balanced_split_covers_each_large_test_atom_count() -> None:
+    sizes = {}
+    previous = {"train": [], "validation": [], "test": []}
+    for size, total, n_val, n_test in [
+        (9, 18, 2, 1), (12, 51, 3, 4), (14, 40, 6, 6),
+    ]:
+        groups = [f"small-{size}-{i}" for i in range(total)]
+        sizes.update({group: size for group in groups})
+        previous["validation"].extend(groups[:n_val])
+        previous["test"].extend(groups[n_val:n_val + n_test])
+        previous["train"].extend(groups[n_val + n_test:])
+    for size, total in [
+        (15, 25), (16, 25), (17, 12), (18, 13),
+        (19, 11), (20, 4), (21, 4), (22, 2),
+    ]:
+        sizes.update({f"large-{size}-{i}": size for i in range(total)})
+    result = _fine_balanced_expansion_splits(previous, list(sizes), sizes,
+                                             "fixed-seed")
+    assert result == _fine_balanced_expansion_splits(
+        previous, list(reversed(sizes)), sizes, "fixed-seed"
+    )
+    assert [len(result[part]) for part in ("train", "validation", "test")] == [
+        125, 40, 40,
+    ]
+    assert set(sum(result.values(), [])) == set(sizes)
+    assert len(sum(result.values(), [])) == len(sizes)
+    for part in ("validation", "test"):
+        assert set(previous[part]) <= set(result[part])
+        assert sum(sizes[group] <= 14 for group in result[part]) == 20
+        assert sum(sizes[group] >= 15 for group in result[part]) == 20
+    assert set(range(15, 23)) <= {sizes[group] for group in result["test"]}
+    assert sum(sizes[group] == 22 for group in result["train"]) == 1
+    assert sum(sizes[group] == 22 for group in result["validation"]) == 0
+    sizes["large-22-0"] = 23
+    with pytest.raises(ValueError, match="size cohorts changed"):
+        _fine_balanced_expansion_splits(previous, list(sizes), sizes, "fixed-seed")
 
 
 def test_balanced_expansion_preserves_old_holdouts_and_covers_large_sizes() -> None:

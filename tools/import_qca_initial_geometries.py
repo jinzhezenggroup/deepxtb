@@ -23,6 +23,17 @@ _ELEMENTS = {"H": 1, "C": 6, "N": 7, "O": 8}
 _PARTITIONS = ("train", "validation", "test")
 _NAME = re.compile(r"^(.*)-([0-9]+)$")
 _BALANCED_LARGE_HOLDOUT = {"15-16": 6, "17-18": 3, "19-22": 2}
+_FINE_SMALL_HOLDOUT_TOTALS = {"3-9": 3, "10-12": 9, "13-14": 8}
+_FINE_LARGE_HOLDOUT = {
+    "15": {"validation": 5, "test": 5},
+    "16": {"validation": 5, "test": 5},
+    "17": {"validation": 2, "test": 2},
+    "18": {"validation": 3, "test": 3},
+    "19": {"validation": 3, "test": 2},
+    "20": {"validation": 1, "test": 1},
+    "21": {"validation": 1, "test": 1},
+    "22": {"validation": 0, "test": 1},
+}
 
 
 def _read_pinned(path: Path, expected: str) -> object:
@@ -179,6 +190,66 @@ def _balanced_expansion_splits(
     }
 
 
+def _fine_balanced_expansion_splits(
+    previous: dict[str, list[str]], eligible: list[str],
+    sizes: dict[str, int], seed: str,
+) -> dict[str, list[str]]:
+    """Keep old holdouts and cover every new atom count in the test set."""
+
+    prior = set(sum((previous[part] for part in _PARTITIONS), []))
+    extra = set(eligible) - prior
+    if len(prior) != 109 or len(extra) != 96 or any(
+        not 3 <= sizes[group] <= 14 for group in prior
+    ) or any(not 15 <= sizes[group] <= 22 for group in extra):
+        raise ValueError("fine balanced expansion size cohorts changed")
+
+    def key(group: str) -> str:
+        return hashlib.sha256(f"{seed}:{group}".encode()).hexdigest()
+
+    selected = {"train": [], "validation": list(previous["validation"]),
+                "test": list(previous["test"])}
+    for stratum, target in _FINE_SMALL_HOLDOUT_TOTALS.items():
+        lower, upper = (int(value) for value in stratum.split("-"))
+        candidates = sorted(
+            (group for group in previous["train"]
+             if lower <= sizes[group] <= upper), key=key,
+        )
+        validation_needed = target - sum(
+            lower <= sizes[group] <= upper for group in previous["validation"]
+        )
+        test_needed = target - sum(
+            lower <= sizes[group] <= upper for group in previous["test"]
+        )
+        if min(validation_needed, test_needed) < 0 or (
+            len(candidates) <= validation_needed + test_needed
+        ):
+            raise ValueError(f"fine balanced small stratum {stratum} changed")
+        selected["validation"].extend(candidates[:validation_needed])
+        selected["test"].extend(
+            candidates[validation_needed:validation_needed + test_needed]
+        )
+        selected["train"].extend(candidates[validation_needed + test_needed:])
+    for size, holdout in _FINE_LARGE_HOLDOUT.items():
+        candidates = sorted(
+            (group for group in extra if sizes[group] == int(size)), key=key,
+        )
+        validation_count, test_count = (
+            holdout[part] for part in ("validation", "test")
+        )
+        if len(candidates) <= validation_count + test_count:
+            raise ValueError(f"fine balanced large size {size} changed")
+        selected["validation"].extend(candidates[:validation_count])
+        selected["test"].extend(
+            candidates[validation_count:validation_count + test_count]
+        )
+        selected["train"].extend(candidates[validation_count + test_count:])
+    if [len(selected[part]) for part in _PARTITIONS] != [125, 40, 40] or (
+        len(sum((selected[part] for part in _PARTITIONS), [])) != len(eligible)
+    ) or set(sum((selected[part] for part in _PARTITIONS), [])) != set(eligible):
+        raise ValueError("fine balanced expansion coverage changed")
+    return {part: sorted(groups, key=key) for part, groups in selected.items()}
+
+
 def verify_geometry_manifest(manifest: Path) -> dict:
     """Independently reload a pilot and recheck every stored geometry hash."""
 
@@ -246,6 +317,8 @@ def import_geometry_selection(
         "sort SHA256(seed:group_id), then 87/11/11",
         "retain-pilot-validation-test; all-extra-groups-train; sha256-within-partition",
         "retain-pilot-holdouts; stratified-extra-11-per-holdout; "
+        "sha256-within-partition",
+        "retain-pilot-holdouts; fine-size-stratified-40-per-holdout; "
         "sha256-within-partition",
     ):
         raise ValueError("unsupported frozen split rule")
@@ -354,13 +427,25 @@ def import_geometry_selection(
                 parent["source"] != source
                 or parent["selection"]["conformer_indices"]
                 != rule["conformer_indices"]
-                or rule["large_holdout_per_stratum"]
-                != _BALANCED_LARGE_HOLDOUT
             ):
-                raise ValueError("balanced expansion source or strata changed")
-            expected = _balanced_expansion_splits(
-                previous, eligible_groups, group_sizes, rule["split_seed"]
-            )
+                raise ValueError("balanced expansion source changed")
+            if rule["split_rule"].startswith("retain-pilot-holdouts; stratified-extra"):
+                if rule["large_holdout_per_stratum"] != _BALANCED_LARGE_HOLDOUT:
+                    raise ValueError("balanced expansion strata changed")
+                expected = _balanced_expansion_splits(
+                    previous, eligible_groups, group_sizes, rule["split_seed"]
+                )
+            else:
+                if (
+                    rule["small_holdout_total_per_stratum"]
+                    != _FINE_SMALL_HOLDOUT_TOTALS
+                    or rule["large_holdout_per_atom_count"]
+                    != _FINE_LARGE_HOLDOUT
+                ):
+                    raise ValueError("fine balanced expansion strata changed")
+                expected = _fine_balanced_expansion_splits(
+                    previous, eligible_groups, group_sizes, rule["split_seed"]
+                )
         if split_groups != expected:
             raise ValueError("expanded molecule split differs from pilot")
     frame_names = sorted(
