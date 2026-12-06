@@ -23,6 +23,7 @@ from deepxtb.prediction import (
     structure_hash,
 )
 from deepxtb.scc_settings import SCCSettings
+from deepxtb.state_label_shards import export_sharded_state_labels
 from deepxtb.state_labels import export_state_labels, load_state_labels
 from tools import import_spice_des_monomers as importer
 
@@ -159,6 +160,111 @@ def test_export_and_reload_covers_all_frames(exported) -> None:
     assert labels.records[0]["native"]["scc_iterations"] == 4
     state = labels.states[labels.records[0]["frame_id"]]
     np.testing.assert_array_equal(state.values, np.zeros_like(state.values))
+
+
+def test_sharded_export_resumes_verified_rows_without_recompute(
+    exported, tmp_path: Path,
+) -> None:
+    geometry, original, bridge = exported
+    bridge.calls.clear()
+    header = tmp_path / "xtbloom.h"
+    header.write_text("published fork header")
+    target = tmp_path / "sharded"
+    assert export_sharded_state_labels(
+        geometry, target, bridge=bridge, source_commit=_SOURCE,
+        header_path=header, shard_size=7, stop_after_shards=2,
+    ) is None
+    assert len(bridge.calls) == 14
+    complete = export_sharded_state_labels(
+        geometry, target, bridge=bridge, source_commit=_SOURCE,
+        header_path=header, shard_size=7, resume=True,
+    )
+    assert len(bridge.calls) == 32
+    expected = load_state_labels(original, geometry)
+    actual = load_state_labels(complete, geometry)
+    assert actual.records == expected.records
+    assert actual.provenance["native_header_sha256"] == file_hash(header)
+    assert len(actual.states) == 32
+    assert len(list(target.glob("shard-*/manifest.json"))) == 5
+
+
+@pytest.mark.parametrize("mutation", ["state", "incomplete", "settings"])
+def test_sharded_resume_rejects_corruption_before_new_solves(
+    exported, tmp_path: Path, mutation: str,
+) -> None:
+    geometry, _, bridge = exported
+    bridge.calls.clear()
+    header = tmp_path / "xtbloom.h"
+    header.write_text("published fork header")
+    target = tmp_path / "sharded"
+    export_sharded_state_labels(
+        geometry, target, bridge=bridge, source_commit=_SOURCE,
+        header_path=header, shard_size=7, stop_after_shards=1,
+    )
+    assert len(bridge.calls) == 7
+    if mutation == "state":
+        path = target / "shard-00000" / "state-000000.npy"
+        path.write_bytes(path.read_bytes() + b"changed")
+        pattern = "hash"
+    elif mutation == "incomplete":
+        path = target / "shard-00000" / "manifest.json"
+        document = json.loads(path.read_text())
+        document["records"].pop()
+        path.write_text(json.dumps(document))
+        pattern = "incomplete"
+    else:
+        header.write_text("changed header")
+        pattern = "identity or settings"
+    with pytest.raises(ValueError, match=pattern):
+        export_sharded_state_labels(
+            geometry, target, bridge=bridge, source_commit=_SOURCE,
+            header_path=header, shard_size=7, resume=True,
+        )
+    assert len(bridge.calls) == 7
+
+
+def test_sharded_export_retains_native_failures(
+    tmp_path: Path,
+) -> None:
+    geometry = _geometry_manifest(tmp_path)
+    bridge = _FakeBridge(_library(tmp_path), fail_frame="3")
+    header = tmp_path / "xtbloom.h"
+    header.write_text("published fork header")
+    manifest = export_sharded_state_labels(
+        geometry, tmp_path / "sharded", bridge=bridge,
+        source_commit=_SOURCE, header_path=header, shard_size=5,
+    )
+    labels = load_state_labels(manifest, geometry)
+    assert len(labels.records) == len(bridge.calls) == 32
+    assert labels.records[3]["status"] == "FAIL"
+    assert len(labels.states) == 31
+    assert not (manifest.parent / "state-000003.npy").exists()
+
+
+def test_sharded_export_rejects_unconverged_native_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    geometry = _geometry_manifest(tmp_path)
+    bridge = _FakeBridge(_library(tmp_path))
+    solve = bridge.gfn2_scc_state_singlepoint
+
+    def nonconverged(structure, *, request_forces):
+        result = solve(structure, request_forces=request_forces)
+        result.result.metadata["scc_converged"] = False
+        return result
+
+    monkeypatch.setattr(bridge, "gfn2_scc_state_singlepoint", nonconverged)
+    header = tmp_path / "xtbloom.h"
+    header.write_text("published fork header")
+    manifest = export_sharded_state_labels(
+        geometry, tmp_path / "sharded", bridge=bridge,
+        source_commit=_SOURCE, header_path=header, shard_size=7,
+    )
+    labels = load_state_labels(manifest, geometry)
+    assert len(labels.records) == len(bridge.calls) == 32
+    assert all(row["status"] == "FAIL" for row in labels.records)
+    assert not labels.states
+    assert not list(manifest.parent.rglob("state-*.npy"))
 
 
 def test_supervised_reader_keeps_mixed_sizes_and_frozen_splits(exported) -> None:

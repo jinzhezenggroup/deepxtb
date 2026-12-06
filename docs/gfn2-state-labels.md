@@ -73,3 +73,39 @@ failure accounting only. Real native labels require execution with the pinned
 state-I/O-capable CPU library. GPU predictor training, checkpoint reload,
 equivariance and held-out solver measurements remain separate acceptance gates
 under #122 and #123.
+
+## Bounded, resumable export for Issue #136
+
+`deepxtb.state_label_shards` writes the same v1 aggregate `manifest.json`
+and `state-NNNNNN.npy` interface above, but solves and verifies bounded shards
+before publishing the aggregate. `plan.json` binds the complete geometry and
+split hashes, shard size, source commit, header and actual loaded library
+SHA-256, strict CPU FP64 SCC settings and v1 representation. Each completed
+shard has a contiguous range, a full PASS/FAIL row per planned frame, and
+verified state hashes. A shard directory is renamed into place only after its
+files and rows have passed reload. An interrupted temporary directory is
+ignored on resume, remains available for diagnosis, and never contributes to
+the aggregate. Resume verifies all completed shards before performing any new
+native solve; corruption or changed settings fails closed. Root state files
+are linked from the completed shards after all shards finish, and the ordinary
+v1 loader validates the final aggregate.
+
+On a clean n4 Slurm compute allocation with an explicitly selected published
+fork build, run:
+
+```bash
+uv run --locked --no-sync python -m deepxtb.state_label_shards \
+  GEOMETRY/manifest.json --output RUNS/state-labels \
+  --library /path/to/installed/libxtbloom.so \
+  --header /path/to/published-fork/include/xtbloom/xtbloom.h \
+  --native-source-commit 3554cc064baed8f63b84e94d22e2c69010fa6376 \
+  --shard-size 64
+```
+
+Use the same arguments plus `--resume` after interruption. For a controlled
+restart check, add `--stop-after-shards 1` to the first invocation. The final
+command exits nonzero when any strict native solve has a retained FAIL row;
+the complete manifest still records all outcomes. The header/source/binary
+hashes bind the files supplied to this command; retain the independent fork
+build record to substantiate their correspondence. This exporter does not
+change xTBloom or the state representation.
