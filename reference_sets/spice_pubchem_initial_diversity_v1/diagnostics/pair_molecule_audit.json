@@ -1,0 +1,46 @@
+{
+  "bootstrap_samples": 10000,
+  "groups": 50,
+  "high_minus_low_bootstrap_95": [
+    [
+      -0.44000000000000006,
+      -0.4450539830500002
+    ],
+    [
+      0.05999999999999994,
+      -0.0046915064500001455
+    ]
+  ],
+  "high_minus_low_mean_by_group": [
+    -0.20000000000000007,
+    -0.2227880219999998
+  ],
+  "improved_group_count": {
+    "high": {
+      "iterations": 37,
+      "total_time": 10
+    },
+    "low": {
+      "iterations": 31,
+      "total_time": 6
+    }
+  },
+  "mean_by_group": {
+    "high": [
+      -1.04,
+      0.645175168
+    ],
+    "low": [
+      -0.84,
+      0.8679631899999998
+    ]
+  },
+  "metrics": [
+    "learned_minus_default_iterations",
+    "learned_minus_default_ms"
+  ],
+  "repeats_per_group": 10,
+  "same_frames": true,
+  "seed": 17,
+  "status": "diagnostic_only"
+}
