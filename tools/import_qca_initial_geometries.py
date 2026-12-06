@@ -207,7 +207,10 @@ def import_geometry_selection(
         ["H", "C", "N", "O"], 0, 1
     ):
         raise ValueError("unsupported native initial-state domain")
-    if rule["split_rule"] != "sort SHA256(seed:group_id), then 87/11/11":
+    if rule["split_rule"] not in (
+        "sort SHA256(seed:group_id), then 87/11/11",
+        "retain-pilot-validation-test; all-extra-groups-train; sha256-within-partition",
+    ):
         raise ValueError("unsupported frozen split rule")
     dataset = _read_pinned(dataset_path, source["dataset_response_sha256"])
     if not isinstance(dataset, dict) or (
@@ -266,14 +269,42 @@ def import_geometry_selection(
         raise ValueError("split groups differ from eligible source molecules")
     if len(sum((split_groups[p] for p in _PARTITIONS), [])) != len(eligible_groups):
         raise ValueError("duplicate molecule crosses source splits")
-    ordered = sorted(
-        eligible_groups,
-        key=lambda group: hashlib.sha256(
+    def split_key(group: str) -> str:
+        return hashlib.sha256(
             f"{rule['split_seed']}:{group}".encode()
-        ).hexdigest(),
-    )
-    if ordered != sum((split_groups[p] for p in _PARTITIONS), []):
-        raise ValueError("frozen molecule split order changed")
+        ).hexdigest()
+
+    if rule["split_rule"] == "sort SHA256(seed:group_id), then 87/11/11":
+        ordered = sorted(eligible_groups, key=split_key)
+        if ordered != sum((split_groups[p] for p in _PARTITIONS), []):
+            raise ValueError("frozen molecule split order changed")
+    else:
+        pilot_path = (
+            Path(__file__).resolve().parents[1]
+            / "reference_sets/spice_des_initial_pilot_v1/source.json"
+        )
+        pilot = _read_pinned(pilot_path, rule["pilot_source_sha256"])
+        if (
+            pilot["selection"]["split_seed"] != rule["split_seed"]
+            or pilot["source"]["dataset_id"] != source["dataset_id"]
+            or pilot["source"]["entry_names_response_sha256"]
+            != source["entry_names_response_sha256"]
+        ):
+            raise ValueError("expanded selection has a different pilot source")
+        previous = pilot["group_splits"]
+        prior_groups = set(sum(previous.values(), []))
+        if not prior_groups < set(eligible_groups):
+            raise ValueError("expanded selection loses a pilot group")
+        expected = {
+            "train": sorted(
+                previous["train"] + list(set(eligible_groups) - prior_groups),
+                key=split_key,
+            ),
+            "validation": previous["validation"],
+            "test": previous["test"],
+        }
+        if split_groups != expected:
+            raise ValueError("expanded molecule split differs from pilot")
     frame_names = sorted(
         f"{group}-{index}" for group in eligible_groups
         for index in rule["conformer_indices"]
