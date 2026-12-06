@@ -48,12 +48,13 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
     start = time.perf_counter_ns()
     prediction_ns = None
     native_ns = None
-    stage = "prediction" if route == "online_model" else "native"
+    stage = "prediction" if route in ("online_model", "cpu_online_model") else "native"
     result = None
     try:
-        if route == "online_model":
+        if route in ("online_model", "cpu_online_model"):
             initial = model.predict(structure)
-            torch.cuda.synchronize()
+            if route == "online_model":
+                torch.cuda.synchronize()
             prediction_ns = time.perf_counter_ns() - start
             stage = "native"
         native_start = time.perf_counter_ns()
@@ -73,7 +74,8 @@ def _measure(item, structure, bridge, model, route, initial, phase, repeat,
         "attempt_id": f"{phase}:{item.frame.frame_id}:{repeat}:{route}",
         "protocol_sha256": protocol_sha,
         "phase": phase, "repeat": repeat, "order": order,
-        "profile": "cuda_fp64_nn_cpu_fp64_scc",
+        "profile": ("cpu_fp64_nn_cpu_fp64_scc" if route == "cpu_online_model"
+                    else "cuda_fp64_nn_cpu_fp64_scc"),
         "frame_id": item.frame.frame_id, "group_id": item.frame.group_id,
         "structure_sha256": structure_hash(item.frame),
         "natom": int(structure.atomic_numbers.size),
@@ -152,6 +154,12 @@ def run(args) -> dict:
         bridge.close()
         raise ValueError("SCC settings differ from label provenance")
     model = bundle.model.eval()
+    cpu_model = None
+    if args.include_cpu_online:
+        cpu_bundle = load_initial_state_bundle(args.bundle, device="cpu")
+        if cpu_bundle.manifest != bundle.manifest:
+            raise ValueError("CPU and CUDA bundles differ")
+        cpu_model = cpu_bundle.model.eval()
     structures = {item.frame.frame_id: item.frame.as_structure_input() for item in frames}
     precomputed = {}
     precompute_ns = {}
@@ -162,10 +170,16 @@ def run(args) -> dict:
         precomputed[frame_id] = model.predict(structures[frame_id])
         torch.cuda.synchronize()
         precompute_ns[frame_id] = time.perf_counter_ns() - start
+        if cpu_model is not None:
+            cpu_state = cpu_model.predict(structures[frame_id])
+            if not np.allclose(cpu_state.values, precomputed[frame_id].values,
+                               rtol=0, atol=1e-10):
+                raise ValueError("CPU and CUDA FP64 predicted states differ")
+    routes = ROUTES + (("cpu_online_model",) if cpu_model is not None else ())
     schedule = [
         {"phase": phase, "frame_id": item.frame.frame_id, "repeat": repeat,
-         "routes": list(ROUTES[(index + repeat) % 4:]
-                        + ROUTES[:(index + repeat) % 4])}
+         "routes": list(routes[(index + repeat) % len(routes):]
+                        + routes[:(index + repeat) % len(routes)])}
         for index, item in enumerate(frames)
         for phase, count in (("warmup", args.warmups), ("measured", args.repeats))
         for repeat in range(count)
@@ -186,14 +200,15 @@ def run(args) -> dict:
         "scc_settings": bridge.calculation_settings.as_dict(),
         "frame_ids": [item.frame.frame_id for item in frames],
         "schedule": schedule,
+        "cpu_online_diagnostic": cpu_model is not None,
         "tolerances": {"energy_abs_hartree": ENERGY_ATOL,
                        "state_component_abs": STATE_ATOL, "relative": 0},
         "timing": {
             "clock": "perf_counter_ns", "cuda_sync_before_each_attempt": True,
-            "cuda_sync_after_online_prediction": True,
+            "cuda_sync_after_cuda_online_prediction": True,
             "model_load_and_precomputation_excluded": True,
             "native_ns": "bridge call including Python validation, fresh context and teardown",
-            "prediction_ns": "online predict, host features, GPU forward, transfer, state construction and sync",
+            "prediction_ns": "online predict through state construction; CUDA route also synchronizes",
             "wall_ns": "after pre-sync through returned owned native result",
             "converged_route": "diagnostic_only_excluded_from_speedup_claim",
             "request_forces": False,
@@ -218,7 +233,9 @@ def run(args) -> dict:
                                else precomputed[frame_id] if route == "precomputed_model"
                                else item.state)
                     row = _measure(
-                        item, structures[frame_id], bridge, model, route, initial,
+                        item, structures[frame_id], bridge,
+                        cpu_model if route == "cpu_online_model" else model,
+                        route, initial,
                         scheduled["phase"], scheduled["repeat"], order, digest,
                     )
                     if (route == "online_model" and row["attempt_status"] == "PASS"
@@ -232,10 +249,12 @@ def run(args) -> dict:
                     stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
                     stream.flush()
                 if scheduled["phase"] == "measured":
-                    for route in ROUTES[1:]:
+                    for route in routes[1:]:
                         try:
                             comparison = _compare(
-                                observed["default"], observed[route],
+                                {**observed["default"],
+                                 "profile": observed[route]["profile"]},
+                                observed[route],
                                 item.state.shell_count,
                             )
                         except Exception as error:
@@ -262,7 +281,7 @@ def run(args) -> dict:
             "prediction": _distribution([row["prediction_ns"] for row in selected
                                          if row["prediction_ns"] is not None]),
         }
-        for route in ROUTES
+        for route in routes
         for selected in ([row for row in measured if row["route"] == route],)
     }
     by_frame = {
@@ -280,7 +299,7 @@ def run(args) -> dict:
                                       and row["route"] == route
                                       and row["scc_iterations"] is not None}),
             }
-            for route in ROUTES
+            for route in routes
         }
         for item in frames
     }
@@ -317,6 +336,7 @@ def main() -> int:
     parser.add_argument("--code-commit", required=True)
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--include-cpu-online", action="store_true")
     args = parser.parse_args()
     if args.warmups < 1 or args.repeats < 1:
         parser.error("warmups and repeats must be positive")
