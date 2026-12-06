@@ -1,0 +1,146 @@
+{
+  "group_bootstrap": {
+    "blocks": [
+      "shell_e",
+      "dipole_e_bohr",
+      "quadrupole_e_bohr2"
+    ],
+    "interval_95": [
+      [
+        -0.024147043917715983,
+        -0.003204569700034959,
+        -0.006695396787986759
+      ],
+      [
+        0.010439988429873495,
+        -0.0015743850281095808,
+        -0.005324562773370417
+      ]
+    ],
+    "metric": "high_minus_low_rmse",
+    "samples": 2000,
+    "seed": 17
+  },
+  "job_id": "2916",
+  "metrics": {
+    "high": {
+      "all": {
+        "dipole_rmse_e_bohr": 0.04905148793623403,
+        "max_abs_shell_charge_sum_e": 2.9698465908722937e-15,
+        "passed": 996,
+        "quadrupole_rmse_e_bohr2": 0.10826509085284826,
+        "shell_rmse_e": 0.059533688039715135
+      },
+      "size:15-22": {
+        "dipole_rmse_e_bohr": 0.05285493680692016,
+        "max_abs_shell_charge_sum_e": 1.9984014443252818e-15,
+        "passed": 239,
+        "quadrupole_rmse_e_bohr2": 0.10583233277147343,
+        "shell_rmse_e": 0.04280482034458631
+      },
+      "size:23-28": {
+        "dipole_rmse_e_bohr": 0.04592044129471645,
+        "max_abs_shell_charge_sum_e": 2.1094237467877974e-15,
+        "passed": 280,
+        "quadrupole_rmse_e_bohr2": 0.09485099250659869,
+        "shell_rmse_e": 0.03554923344134735
+      },
+      "size:29-34": {
+        "dipole_rmse_e_bohr": 0.04206139943621063,
+        "max_abs_shell_charge_sum_e": 2.9698465908722937e-15,
+        "passed": 337,
+        "quadrupole_rmse_e_bohr2": 0.09321946798171071,
+        "shell_rmse_e": 0.029423488470180236
+      },
+      "size:4-14": {
+        "dipole_rmse_e_bohr": 0.06222674957255898,
+        "max_abs_shell_charge_sum_e": 8.881784197001252e-16,
+        "passed": 140,
+        "quadrupole_rmse_e_bohr2": 0.1592384617885064,
+        "shell_rmse_e": 0.13219493738691915
+      },
+      "source:405": {
+        "dipole_rmse_e_bohr": 0.05162849587482087,
+        "max_abs_shell_charge_sum_e": 2.831068712794149e-15,
+        "passed": 520,
+        "quadrupole_rmse_e_bohr2": 0.11944177591223033,
+        "shell_rmse_e": 0.07425015670699557
+      },
+      "source:406": {
+        "dipole_rmse_e_bohr": 0.04607181665547401,
+        "max_abs_shell_charge_sum_e": 2.9698465908722937e-15,
+        "passed": 476,
+        "quadrupole_rmse_e_bohr2": 0.09455722673223765,
+        "shell_rmse_e": 0.03732883543748911
+      }
+    },
+    "low": {
+      "all": {
+        "dipole_rmse_e_bohr": 0.051478190775262646,
+        "max_abs_shell_charge_sum_e": 2.886579864025407e-15,
+        "passed": 996,
+        "quadrupole_rmse_e_bohr2": 0.11424059787106497,
+        "shell_rmse_e": 0.06834953179813591
+      },
+      "size:15-22": {
+        "dipole_rmse_e_bohr": 0.05537941794614672,
+        "max_abs_shell_charge_sum_e": 1.1102230246251565e-15,
+        "passed": 239,
+        "quadrupole_rmse_e_bohr2": 0.11011925470683322,
+        "shell_rmse_e": 0.041699031055061224
+      },
+      "size:23-28": {
+        "dipole_rmse_e_bohr": 0.04678224253698321,
+        "max_abs_shell_charge_sum_e": 1.9984014443252818e-15,
+        "passed": 280,
+        "quadrupole_rmse_e_bohr2": 0.10164405921274915,
+        "shell_rmse_e": 0.036319199676276614
+      },
+      "size:29-34": {
+        "dipole_rmse_e_bohr": 0.04511013958858213,
+        "max_abs_shell_charge_sum_e": 2.886579864025407e-15,
+        "passed": 337,
+        "quadrupole_rmse_e_bohr2": 0.10114830017371204,
+        "shell_rmse_e": 0.03018967043997935
+      },
+      "size:4-14": {
+        "dipole_rmse_e_bohr": 0.06589213494975528,
+        "max_abs_shell_charge_sum_e": 1.1102230246251565e-15,
+        "passed": 140,
+        "quadrupole_rmse_e_bohr2": 0.16387871821013303,
+        "shell_rmse_e": 0.15948366715164644
+      },
+      "source:405": {
+        "dipole_rmse_e_bohr": 0.05400206377836682,
+        "max_abs_shell_charge_sum_e": 2.6645352591003757e-15,
+        "passed": 520,
+        "quadrupole_rmse_e_bohr2": 0.1252923306548251,
+        "shell_rmse_e": 0.08752472506472898
+      },
+      "source:406": {
+        "dipole_rmse_e_bohr": 0.04857135885712858,
+        "max_abs_shell_charge_sum_e": 2.886579864025407e-15,
+        "passed": 476,
+        "quadrupole_rmse_e_bohr2": 0.10079164716973066,
+        "shell_rmse_e": 0.037502704783546996
+      }
+    }
+  },
+  "model_identities": {
+    "high": {
+      "bundle_hash": "4f85b17410fd1bf9e5a8f6a7db4c165f1182d64863571b81515b7f2d27a342cb",
+      "geometry_hash": "74b40a397d00f2935209073e9dfd29eaca405cd59c6a11fcc5fdae6e785aef5e",
+      "labels_hash": "7e002fddd8d3b8a0df3b5c89fbeee4603a9fe20c7def5218b8f3bdd353aba3fc"
+    },
+    "low": {
+      "bundle_hash": "9c240462e107cfd494847a417fde04467562e63fc8432d0d70accaabea653151",
+      "geometry_hash": "9d4891d1821f587d27977969fd82dfd5b8be1e8f0af442c145ce7eafeaf2c7d7",
+      "labels_hash": "8ae9393469ced23248f794dbf3923c666b420a85d6c4ba42b5ed98bd1acff3e3"
+    }
+  },
+  "same_test_state_sha256": true,
+  "script_sha256": "8675ab0306e80e4b953a2adda72598c3f398113110eb4bbf5bae44140255fb56",
+  "status": "diagnostic_only",
+  "test_frame_count": 996,
+  "test_group_count": 50
+}

@@ -1,0 +1,297 @@
+{
+  "attempts_sha256": "09d5bad2d1738cac23a71d7606c6ff77ff6240647b3c9cd05e2b9e5bb9751405",
+  "cohort": "low",
+  "completed_at_utc": "2026-12-06T10:27:49.833512+00:00",
+  "format": "deepxtb.initial_state_pair_diagnostic",
+  "pairs_sha256": "6233a09f20d034701372bd86e37ca9ddd5cf749f38286de0c6f5b6011055aac3",
+  "protocol_sha256": "a4dddf9807f4b47cdc117df35f618665351d1e9112fe621b860b98de0c4c715c",
+  "result": {
+    "all_attempt_latency": {
+      "default": {
+        "iqr_seconds": 0.023003504249999997,
+        "median_seconds": 0.0256108955,
+        "p95_seconds": 0.060382018700000005
+      },
+      "learned": {
+        "iqr_seconds": 0.02188970025,
+        "median_seconds": 0.027856475,
+        "p95_seconds": 0.05716934035
+      }
+    },
+    "different_final_state_pairs": 0,
+    "failed_pairs": 0,
+    "non_improving_iteration_pairs": 190,
+    "route_coverage": {
+      "default": {
+        "failed": 0,
+        "not_run": 0,
+        "passed": 500,
+        "planned": 500
+      },
+      "learned": {
+        "failed": 0,
+        "not_run": 0,
+        "passed": 500,
+        "planned": 500
+      }
+    },
+    "same_final_state_frames": 50,
+    "same_final_state_molecules": 50,
+    "same_final_state_pairs": 500,
+    "same_state_by_frame": {
+      "405:103922706-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9675092715779217,
+        "same_state_pairs": 10
+      },
+      "405:103939760-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9706787477165693,
+        "same_state_pairs": 10
+      },
+      "405:134981966-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9589045464584119,
+        "same_state_pairs": 10
+      },
+      "405:135001269-1": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9837818249368762,
+        "same_state_pairs": 10
+      },
+      "405:135023460-1": {
+        "median_iteration_delta": 1.0,
+        "median_time_ratio_default_over_learned": 0.9223676424186261,
+        "same_state_pairs": 10
+      },
+      "405:135035206-0": {
+        "median_iteration_delta": -3.0,
+        "median_time_ratio_default_over_learned": 0.9816468811759833,
+        "same_state_pairs": 10
+      },
+      "405:135072529-1": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 1.0154481264922741,
+        "same_state_pairs": 10
+      },
+      "405:135095003-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.8078742744135651,
+        "same_state_pairs": 10
+      },
+      "405:135097233-0": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 1.0027493518403816,
+        "same_state_pairs": 10
+      },
+      "405:135098945-10": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.646678807082273,
+        "same_state_pairs": 10
+      },
+      "405:135099623-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9674589593076186,
+        "same_state_pairs": 10
+      },
+      "405:135108320-0": {
+        "median_iteration_delta": 3.0,
+        "median_time_ratio_default_over_learned": 0.8601862448603876,
+        "same_state_pairs": 10
+      },
+      "405:135114168-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9708692886376376,
+        "same_state_pairs": 10
+      },
+      "405:135120332-1": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.613719465554456,
+        "same_state_pairs": 10
+      },
+      "405:135165916-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.979547287911391,
+        "same_state_pairs": 10
+      },
+      "405:135197762-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.982048334777563,
+        "same_state_pairs": 10
+      },
+      "405:135238925-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9896611983812513,
+        "same_state_pairs": 10
+      },
+      "405:135240603-0": {
+        "median_iteration_delta": -3.0,
+        "median_time_ratio_default_over_learned": 1.0630243656472858,
+        "same_state_pairs": 10
+      },
+      "405:135258567-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9860410975730501,
+        "same_state_pairs": 10
+      },
+      "405:135263244-0": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.9523808963410507,
+        "same_state_pairs": 10
+      },
+      "405:135284252-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9117184482538017,
+        "same_state_pairs": 10
+      },
+      "405:252622858-1": {
+        "median_iteration_delta": -3.0,
+        "median_time_ratio_default_over_learned": 1.0606383564973663,
+        "same_state_pairs": 10
+      },
+      "405:252662250-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9716971811435373,
+        "same_state_pairs": 10
+      },
+      "405:383542818-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.960058276795921,
+        "same_state_pairs": 10
+      },
+      "405:402364529-11": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9200596747658972,
+        "same_state_pairs": 10
+      },
+      "405:405023542-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9560016965771314,
+        "same_state_pairs": 10
+      },
+      "406:103969504-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9652441406558826,
+        "same_state_pairs": 10
+      },
+      "406:104016862-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9665577759899364,
+        "same_state_pairs": 10
+      },
+      "406:104035986-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9639086491872659,
+        "same_state_pairs": 10
+      },
+      "406:134979857-10": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.9587845567840361,
+        "same_state_pairs": 10
+      },
+      "406:134994464-0": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.9502547230263974,
+        "same_state_pairs": 10
+      },
+      "406:135001818-11": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9439290242061383,
+        "same_state_pairs": 10
+      },
+      "406:135005583-1": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.9881113174025791,
+        "same_state_pairs": 10
+      },
+      "406:135081044-1": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9889087843924375,
+        "same_state_pairs": 10
+      },
+      "406:135097472-1": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.8934260417011499,
+        "same_state_pairs": 10
+      },
+      "406:135099994-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.696041407707984,
+        "same_state_pairs": 10
+      },
+      "406:135101104-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.8842664609449362,
+        "same_state_pairs": 10
+      },
+      "406:135105868-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9365775084258038,
+        "same_state_pairs": 10
+      },
+      "406:135106738-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9268755070401653,
+        "same_state_pairs": 10
+      },
+      "406:135192681-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.964859943837834,
+        "same_state_pairs": 10
+      },
+      "406:135210084-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9841439837860151,
+        "same_state_pairs": 10
+      },
+      "406:135213691-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9623681753332736,
+        "same_state_pairs": 10
+      },
+      "406:135225748-1": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 1.0249975887713534,
+        "same_state_pairs": 10
+      },
+      "406:135238098-0": {
+        "median_iteration_delta": -2.0,
+        "median_time_ratio_default_over_learned": 0.9613037484019137,
+        "same_state_pairs": 10
+      },
+      "406:135274132-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9317828810388211,
+        "same_state_pairs": 10
+      },
+      "406:135362067-0": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9568425381138388,
+        "same_state_pairs": 10
+      },
+      "406:252648523-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9983773657575472,
+        "same_state_pairs": 10
+      },
+      "406:376070501-1": {
+        "median_iteration_delta": 0.0,
+        "median_time_ratio_default_over_learned": 0.9370078272275796,
+        "same_state_pairs": 10
+      },
+      "406:433937247-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9863669555468527,
+        "same_state_pairs": 10
+      },
+      "406:440726519-0": {
+        "median_iteration_delta": -1.0,
+        "median_time_ratio_default_over_learned": 0.9938288539031968,
+        "same_state_pairs": 10
+      }
+    },
+    "scheduled_pairs": 500,
+    "slower_or_equal_time_pairs": 449
+  },
+  "status": "diagnostic_only"
+}
