@@ -21,11 +21,12 @@ from .initial_state_bundle import (
     save_initial_state_bundle,
 )
 from .initial_state_model import (
-    GeometricInitialStateModel,
     IndexedSupervisedStateFrame,
+    InitialStateModel,
     SupervisedStateDataset,
     SupervisedStateFrame,
     index_supervised_states,
+    make_initial_state_model,
 )
 from .prediction import canonical_hash, file_hash
 
@@ -96,7 +97,7 @@ def _normalization(frames: tuple[StateFrame, ...]) -> list[float]:
 
 
 def _loss(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frame: StateFrame,
     scale: torch.Tensor,
 ) -> torch.Tensor:
@@ -115,7 +116,7 @@ def _loss(
 
 @torch.no_grad()
 def _mean_loss(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frames: tuple[StateFrame, ...], scale: torch.Tensor,
 ) -> float:
     if not frames:
@@ -127,7 +128,7 @@ def _mean_loss(
 
 @torch.no_grad()
 def _metrics(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frames: tuple[StateFrame, ...],
 ) -> dict:
     if not frames:
@@ -231,6 +232,7 @@ def run_training(
     seed: int = 17,
     hidden_dim: int = 32,
     radial_centers: int = 16,
+    architecture: str = "baseline-v1",
     batch_size: int = 16,
     shuffle: bool = True,
     checkpoint_every: int = 100,
@@ -260,6 +262,12 @@ def run_training(
         not math.isfinite(learning_rate) or learning_rate <= 0
     ):
         raise ValueError("learning_rate must be finite and positive")
+    if architecture == "baseline":
+        architecture = "baseline-v1"
+    if architecture not in {"baseline-v1", "multibody-v1"}:
+        raise ValueError(
+            "architecture must be 'baseline-v1' or 'multibody-v1'"
+        )
     try:
         selected = torch.device(device)
     except (RuntimeError, ValueError) as error:
@@ -284,8 +292,8 @@ def run_training(
         target.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    model = GeometricInitialStateModel(
-        hidden_dim=hidden_dim, radial_centers=radial_centers
+    model = make_initial_state_model(
+        architecture, hidden_dim=hidden_dim, radial_centers=radial_centers
     ).to(selected)
     parameter = next(model.parameters())
     if parameter.device.type != "cuda" or parameter.dtype != torch.float64:
@@ -318,6 +326,8 @@ def run_training(
         "checkpoint_every": checkpoint_every,
         "normalization": scales,
     }
+    if architecture != "baseline-v1":
+        optimization_contract["architecture"] = architecture
     contract_hash = canonical_hash(optimization_contract)
     if resume:
         saved = _load_checkpoint(target, contract_hash, train_count)
@@ -468,6 +478,7 @@ def run_training(
         "optimization": {
             "epochs": epochs, "learning_rate": float(learning_rate),
             "optimizer": "Adam", "selection": "minimum_validation_loss",
+            "architecture": architecture,
             "batch_size": batch_size, "shuffle": shuffle,
             "checkpoint_every_updates": checkpoint_every,
             "optimizer_updates": updates,
@@ -541,6 +552,10 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--radial-centers", type=int, default=16)
+    parser.add_argument(
+        "--architecture", choices=("baseline-v1", "multibody-v1"),
+        default="baseline-v1",
+    )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--no-shuffle", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=100,
@@ -556,6 +571,7 @@ def main() -> int:
         code_commit=args.code_commit, device=args.device, epochs=args.epochs,
         learning_rate=args.learning_rate, seed=args.seed,
         hidden_dim=args.hidden_dim, radial_centers=args.radial_centers,
+        architecture=args.architecture,
         batch_size=args.batch_size, shuffle=not args.no_shuffle,
         checkpoint_every=args.checkpoint_every, resume=args.resume,
         stop_after_epoch=args.stop_after_epoch,

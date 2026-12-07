@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 from deepxtb import GFN2SCCState, StructureInput
-from deepxtb.initial_state_model import GeometricInitialStateModel
+from deepxtb.initial_state_model import (
+    GeometricInitialStateModel,
+    GeometricInitialStateMultibodyModel,
+)
 
 
 def water() -> StructureInput:
@@ -90,6 +93,57 @@ def test_atom_permutation_permutates_atom_blocks() -> None:
     charge, dipole, quadrupole = unpack(model.predict(structure).values, structure)
     p_charge, p_dipole, p_quadrupole = unpack(model.predict(permuted).values, permuted)
     # Shell order follows atom order; H has one shell and O has two.
+    shell_indices = np.array([3, 0, 1, 2])
+    np.testing.assert_allclose(p_charge, charge[shell_indices])
+    np.testing.assert_allclose(p_dipole, dipole[permutation])
+    np.testing.assert_allclose(p_quadrupole, quadrupole[permutation])
+
+
+def test_multibody_model_preserves_state_invariances() -> None:
+    structure = water()
+    model = GeometricInitialStateMultibodyModel(hidden_dim=8, radial_centers=5)
+    assert model.architecture == "multibody-v1"
+    predicted = model.predict(structure)
+    assert predicted.values.dtype == np.dtype(np.float64)
+    assert np.isfinite(predicted.values).all()
+    assert np.sum(predicted.values[: predicted.shell_count]) == pytest.approx(0.0)
+
+    theta = 0.63
+    rotation = np.array([
+        [np.cos(theta), -np.sin(theta), 0.0],
+        [np.sin(theta), np.cos(theta), 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    rotated = StructureInput(
+        structure.atomic_numbers, structure.positions @ rotation.T
+    )
+    original = predicted.values
+    transformed = model.predict(rotated).values
+    charge, dipole, quadrupole = unpack(original, structure)
+    r_charge, r_dipole, r_quadrupole = unpack(transformed, rotated)
+    np.testing.assert_allclose(r_charge, charge, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(r_dipole, dipole @ rotation.T, atol=1e-10, rtol=0)
+
+    def matrix(values: np.ndarray) -> np.ndarray:
+        return np.stack([
+            np.array([
+                [v[0], v[1], v[3]],
+                [v[1], v[2], v[4]],
+                [v[3], v[4], v[5]],
+            ])
+            for v in values
+        ])
+
+    q, rq = matrix(quadrupole), matrix(r_quadrupole)
+    np.testing.assert_allclose(rq, rotation @ q @ rotation.T, atol=1e-10, rtol=0)
+
+    permutation = np.array([2, 0, 1])
+    permuted = StructureInput(
+        structure.atomic_numbers[permutation], structure.positions[permutation]
+    )
+    p_charge, p_dipole, p_quadrupole = unpack(
+        model.predict(permuted).values, permuted
+    )
     shell_indices = np.array([3, 0, 1, 2])
     np.testing.assert_allclose(p_charge, charge[shell_indices])
     np.testing.assert_allclose(p_dipole, dipole[permutation])

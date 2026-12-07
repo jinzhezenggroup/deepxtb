@@ -10,20 +10,26 @@ from typing import Any
 import numpy as np
 import torch
 
-from .initial_state_model import GeometricInitialStateModel
+from .initial_state_model import (
+    GeometricInitialStateModel,
+    GeometricInitialStateMultibodyModel,
+    InitialStateModel,
+    make_initial_state_model,
+)
 from .prediction import canonical_hash, file_hash
 
 _FORMAT = "deepxtb.geometric_gfn2_initial_state"
+_MULTIBODY_FORMAT = "deepxtb.geometric_gfn2_initial_state_multibody"
 
 
 @dataclass(frozen=True)
 class InitialStateBundle:
-    model: GeometricInitialStateModel
+    model: InitialStateModel
     manifest: dict[str, Any]
 
 
 def save_initial_state_bundle(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     output: str | Path,
     *,
     training_identity: dict[str, Any],
@@ -31,8 +37,10 @@ def save_initial_state_bundle(
 ) -> Path:
     """Store FP64 parameters without pickle and bind them to training lineage."""
 
-    if not isinstance(model, GeometricInitialStateModel):
-        raise TypeError("model must be GeometricInitialStateModel")
+    if not isinstance(
+        model, (GeometricInitialStateModel, GeometricInitialStateMultibodyModel)
+    ):
+        raise TypeError("model must be a supported initial-state model")
     if not np.isfinite(validation_loss) or validation_loss < 0:
         raise ValueError("validation_loss must be finite and nonnegative")
     if not isinstance(training_identity, dict) or not {
@@ -53,8 +61,12 @@ def save_initial_state_bundle(
     target.mkdir(parents=True, exist_ok=False)
     weight_path = target / "weights.npz"
     np.savez_compressed(weight_path, **weights)
+    format_name = (
+        _FORMAT if isinstance(model, GeometricInitialStateModel)
+        else _MULTIBODY_FORMAT
+    )
     manifest = {
-        "format": _FORMAT, "version": 1,
+        "format": format_name, "version": 1,
         "model_config": {
             "hidden_dim": model.hidden_dim,
             "radial_centers": model.radial_centers,
@@ -93,12 +105,20 @@ def load_initial_state_bundle(
     if source.is_dir():
         source = source / "manifest.json"
     manifest = json.loads(source.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or set(manifest) != {
-        "format", "version", "model_config", "dtype", "weights_file",
-        "weights_sha256", "training_identity", "training_identity_sha256",
-        "validation_loss",
-    } or manifest["format"] != _FORMAT or manifest["version"] != 1:
+    if (
+        not isinstance(manifest, dict)
+        or set(manifest) != {
+            "format", "version", "model_config", "dtype", "weights_file",
+            "weights_sha256", "training_identity", "training_identity_sha256",
+            "validation_loss",
+        }
+        or manifest["format"] not in {_FORMAT, _MULTIBODY_FORMAT}
+        or manifest["version"] != 1
+    ):
         raise ValueError("unsupported initial-state bundle manifest")
+    architecture = (
+        "baseline-v1" if manifest["format"] == _FORMAT else "multibody-v1"
+    )
     config = manifest["model_config"]
     if not isinstance(config, dict) or set(config) != {"hidden_dim", "radial_centers"}:
         raise ValueError("invalid initial-state model configuration")
@@ -127,7 +147,7 @@ def load_initial_state_bundle(
         raise ValueError("initial-state weights must remain inside bundle")
     if file_hash(weights_path) != manifest["weights_sha256"]:
         raise ValueError("initial-state weights hash mismatch")
-    model = GeometricInitialStateModel(**config)
+    model = make_initial_state_model(architecture, **config)
     expected = model.state_dict()
     with np.load(weights_path, allow_pickle=False) as archive:
         if set(archive.files) != set(expected):

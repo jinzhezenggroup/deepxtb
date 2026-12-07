@@ -42,10 +42,12 @@ from .initial_state_bundle import (
 )
 from .initial_state_model import (
     GeometricInitialStateModel,
+    GeometricInitialStateMultibodyModel,
     PredictedState,
     SupervisedStateDataset,
     SupervisedStateFrame,
     load_supervised_states,
+    make_initial_state_model,
 )
 from .model import CorrectionResult, DeepXTBDPA4Model
 from .native_bridge import (
@@ -112,6 +114,7 @@ __all__ = [
     "GFN2SCCIOResult",
     "GFN2SCCState",
     "GeometricInitialStateModel",
+    "GeometricInitialStateMultibodyModel",
     "NATIVE_ABI_VERSION",
     "NativeABICheck",
     "NativeLibraryError",
@@ -142,6 +145,7 @@ __all__ = [
     "load_radial_inference_bundle",
     "load_initial_state_bundle",
     "load_supervised_states",
+    "make_initial_state_model",
     "load_training_frame",
     "load_training_frames",
     "load_reference_dataset",

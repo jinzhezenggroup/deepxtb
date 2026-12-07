@@ -100,3 +100,27 @@ timing belong to [the paired evaluation protocol](learned-scc-initial-state-eval
 The measured 1,090-frame CUDA FP64 pilot, epoch-boundary restart comparison,
 held-out block errors and resource extrapolation for Issue #136 are recorded
 in [the pilot report](issue136-gpu-pilot.md).
+
+## Experimental architecture comparison
+
+The historical `baseline-v1` model remains the default and its source and
+bundle format are preserved for replay. An opt-in `multibody-v1` candidate
+adds one residual scalar message-passing update plus invariant norms of
+equivariant first- and traceless second-moment neighbour summaries. It keeps
+the same shell-charge, dipole and quadrupole output contract and remains
+`O(N^2)`; it does not enumerate explicit atom triples.
+
+Select it only for a comparison run:
+
+```bash
+uv run --locked --no-sync python -m deepxtb.initial_state_train \
+  GEOMETRY/manifest.json LABELS/manifest.json \
+  --output OUTPUT --code-commit EXACT_SHA \
+  --device cuda:0 --architecture multibody-v1
+```
+
+This architecture is experimental. Unit tests establish finite output,
+charge conservation, rigid-rotation covariance, atom permutation covariance
+and bundle reload. They do not establish lower state error or SCC speedup.
+Compare it with a baseline run using the same frozen data, split, seed,
+training budget, native library and inference-inclusive paired protocol.

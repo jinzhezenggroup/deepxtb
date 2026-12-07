@@ -10,6 +10,8 @@ import torch
 
 from deepxtb import (
     GeometricInitialStateModel,
+    GeometricInitialStateMultibodyModel,
+    StructureInput,
     load_initial_state_bundle,
     save_initial_state_bundle,
 )
@@ -44,12 +46,34 @@ def test_bundle_round_trip_without_pickle(tmp_path: Path) -> None:
     loaded = load_initial_state_bundle(
         path.parent, expected_training_identity=identity()
     )
+    document = json.loads(path.read_text())
+    assert document["format"] == "deepxtb.geometric_gfn2_initial_state"
     assert loaded.manifest["dtype"] == "float64"
     for left, right in zip(
         model.state_dict().values(), loaded.model.state_dict().values(), strict=True
     ):
         torch.testing.assert_close(left, right)
     assert not list(tmp_path.rglob("*.pt"))
+
+
+def test_multibody_bundle_round_trip_keeps_baseline_format_separate(
+    tmp_path: Path,
+) -> None:
+    model = GeometricInitialStateMultibodyModel(hidden_dim=4, radial_centers=3)
+    path = save_initial_state_bundle(
+        model, tmp_path / "bundle", training_identity=identity(), validation_loss=0.25
+    )
+    document = json.loads(path.read_text())
+    assert document["format"] == "deepxtb.geometric_gfn2_initial_state_multibody"
+    loaded = load_initial_state_bundle(path, expected_training_identity=identity())
+    assert isinstance(loaded.model, GeometricInitialStateMultibodyModel)
+    structure = StructureInput(
+        np.array([8, 1, 1]),
+        np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [-0.3, 1.2, 0.0]]),
+    )
+    torch.testing.assert_close(
+        model(structure).values, loaded.model(structure).values
+    )
 
 
 @pytest.mark.parametrize("mutation", ["weights", "identity", "extra"])

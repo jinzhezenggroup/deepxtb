@@ -206,6 +206,8 @@ class GeometricInitialStateModel(nn.Module):
     The model uses no SCC density, default guess, label, or native call.
     """
 
+    architecture = "baseline-v1"
+
     def __init__(self, *, hidden_dim: int = 32, radial_centers: int = 16) -> None:
         super().__init__()
         if hidden_dim < 1 or radial_centers < 1:
@@ -281,3 +283,172 @@ class GeometricInitialStateModel(nn.Module):
         """Create a geometry-bound native state from a single new structure."""
 
         return self(structure).to_native(structure)
+
+
+class GeometricInitialStateMultibodyModel(nn.Module):
+    """A small multibody extension kept separate from the baseline model.
+
+    The baseline GeometricInitialStateModel is intentionally left unchanged
+    for comparison and replay. This experimental variant adds one residual
+    scalar message-passing update and two local tensor summaries: an
+    equivariant first moment and a traceless second moment of neighbour
+    directions. Their squared norms are scalar angular-environment features;
+    the final dipoles and quadrupoles are still assembled from vectors and
+    rank-two tensors, so rigid rotations preserve the v1 output contract.
+
+    The implementation remains O(natom**2) and does not enumerate explicit
+    atom triples. It is a candidate architecture, not evidence of better
+    labels or faster native SCC.
+    """
+
+    architecture = "multibody-v1"
+
+    def __init__(self, *, hidden_dim: int = 32, radial_centers: int = 16) -> None:
+        super().__init__()
+        if hidden_dim < 1 or radial_centers < 1:
+            raise ValueError("hidden_dim and radial_centers must be positive")
+        self.hidden_dim = hidden_dim
+        self.radial_centers = radial_centers
+        self.register_buffer("centers", torch.linspace(0.0, 12.0, radial_centers))
+        self.embedding = nn.Embedding(9, hidden_dim)
+        self.message = nn.Sequential(
+            nn.Linear(2 * hidden_dim + radial_centers, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.update = nn.Sequential(
+            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.angular = nn.Sequential(
+            nn.Linear(2 * hidden_dim + radial_centers, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2),
+        )
+        self.atom_head = nn.Sequential(
+            nn.Linear(hidden_dim + 2, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 3),
+        )
+        self.pair_head = nn.Sequential(
+            nn.Linear(2 * hidden_dim + radial_centers + 4, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2),
+        )
+        self.double()
+
+    @staticmethod
+    def _validate_structure(structure: StructureInput) -> list[int]:
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be StructureInput")
+        if structure.charge != 0 or structure.multiplicity != 1:
+            raise ValueError("initial-state predictor requires a neutral singlet")
+        numbers = [int(z) for z in structure.atomic_numbers]
+        if any(z not in _SHELLS for z in numbers):
+            raise ValueError("initial-state predictor supports only H/C/N/O")
+        return numbers
+
+    def forward(self, structure: StructureInput) -> PredictedState:
+        numbers = self._validate_structure(structure)
+        parameter = next(self.parameters())
+        z = torch.as_tensor(numbers, dtype=torch.long, device=parameter.device)
+        xyz = torch.as_tensor(
+            np.asarray(structure.positions).copy(), dtype=parameter.dtype,
+            device=parameter.device,
+        )
+        displacement = xyz[None, :, :] - xyz[:, None, :]
+        distance2 = displacement.square().sum(dim=-1)
+        distance = torch.sqrt(distance2 + 1e-24)
+        radial = torch.exp(-((distance[..., None] - self.centers) / 1.5).square())
+        h = self.embedding(z)
+        pair0 = torch.cat((
+            h[:, None, :].expand(-1, len(numbers), -1),
+            h[None, :, :].expand(len(numbers), -1, -1), radial,
+        ), dim=-1)
+        mask = ~torch.eye(len(numbers), dtype=torch.bool, device=parameter.device)
+        messages = self.message(pair0) * mask[..., None]
+        context = messages.sum(dim=1) / max(len(numbers) - 1, 1)
+        h1 = h + self.update(torch.cat((h, context), dim=-1))
+
+        # Directional environment summaries. The first moment is a vector;
+        # the second is a traceless rank-two tensor. Their norms are invariant
+        # scalar descriptors carrying local angular information.
+        angular_coefficients = self.angular(pair0) * mask[..., None]
+        local_vector = torch.einsum(
+            "ij,ijc->ic", angular_coefficients[..., 0], displacement
+        )
+        identity = torch.eye(3, dtype=parameter.dtype, device=parameter.device)
+        traceless_dyad = (
+            displacement[..., :, None] * displacement[..., None, :]
+            - distance2[..., None, None] * identity / 3.0
+        )
+        local_tensor = torch.einsum(
+            "ij,ijcd->icd", angular_coefficients[..., 1], traceless_dyad
+        )
+        vector_norm2 = local_vector.square().sum(dim=-1, keepdim=True)
+        tensor_norm2 = local_tensor.square().sum(
+            dim=(-1, -2), keepdim=True
+        ).squeeze(-1)
+        scalar_environment = torch.cat((vector_norm2, tensor_norm2), dim=-1)
+
+        atoms = self.atom_head(torch.cat((h1, scalar_environment), dim=-1))
+        pair1 = torch.cat((
+            h1[:, None, :].expand(-1, len(numbers), -1),
+            h1[None, :, :].expand(len(numbers), -1, -1), radial,
+            scalar_environment[:, None, :].expand(-1, len(numbers), -1),
+            scalar_environment[None, :, :].expand(len(numbers), -1, -1),
+        ), dim=-1)
+        coefficients = self.pair_head(pair1) * mask[..., None]
+        dipoles = torch.einsum("ij,ijc->ic", coefficients[..., 0], displacement)
+        dyad = displacement[..., :, None] * displacement[..., None, :]
+        quadrupoles = torch.einsum("ij,ijcd->icd", coefficients[..., 1], dyad)
+        quadrupoles = quadrupoles + atoms[:, 2, None, None] * identity
+
+        charges = torch.cat(tuple(
+            atoms[i, :_SHELLS[number]] for i, number in enumerate(numbers)
+        ))
+        charges = charges - charges.mean()
+        six = quadrupoles[:, (0, 0, 1, 0, 1, 2), (0, 1, 1, 2, 2, 2)]
+        values = torch.cat((charges, dipoles.flatten(), six.flatten()))
+        if not torch.isfinite(values).all():
+            raise ValueError("initial-state prediction is non-finite")
+        return PredictedState(
+            values, int(charges.numel()), _geometry_digest(structure)
+        )
+
+    @torch.no_grad()
+    def predict(self, structure: StructureInput) -> GFN2SCCState:
+        """Create a geometry-bound native state from a single new structure."""
+
+        return self(structure).to_native(structure)
+
+
+InitialStateModel = GeometricInitialStateModel | GeometricInitialStateMultibodyModel
+
+
+def make_initial_state_model(
+    architecture: str = "baseline-v1",
+    *,
+    hidden_dim: int = 32,
+    radial_centers: int = 16,
+) -> InitialStateModel:
+    """Construct one explicitly named initial-state architecture.
+
+    The baseline remains the default and keeps its historical checkpoint
+    layout. New architectures must opt in by name so comparison runs cannot
+    silently change model semantics.
+    """
+
+    if architecture in {"baseline", "baseline-v1"}:
+        return GeometricInitialStateModel(
+            hidden_dim=hidden_dim, radial_centers=radial_centers
+        )
+    if architecture == "multibody-v1":
+        return GeometricInitialStateMultibodyModel(
+            hidden_dim=hidden_dim, radial_centers=radial_centers
+        )
+    raise ValueError(
+        "unsupported initial-state architecture: "
+        f"{architecture!r}; expected 'baseline-v1' or 'multibody-v1'"
+    )
