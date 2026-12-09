@@ -134,3 +134,25 @@ Unit tests verify finiteness, charge conservation, traceless quadrupoles,
 proper and improper `O(3)` equivariance, atom-permutation equivariance,
 cutoff isolation and bundle reload. Accuracy and SCC speedup require real
 held-out GPU training and paired native evaluation on n4.
+
+### CPU inference backends (`local-equivariant-v1`)
+
+An eval-mode CPU FP64 `LocalEquivariantInitialStateModel` exposes three
+distinguishable CPU inference surfaces:
+
+- `predict(structure)`: reference PyTorch FP64 path;
+- `predict_cpu_numpy(structure, precision="fp64"|"fp32")`: sparse-edge
+  symmetric-6 NumPy path;
+- `compile_cpu_native(precision="fp64"|"fp32")` /
+  `predict_cpu_native(structure, precision="fp64"|"fp32")`: fused C++17 CPU
+  kernel (`deepxtb/csrc/local_equivariant_infer.cpp`, with AVX2+FMA `6x16`
+  packed micro-kernels and register-pinned edge-tile accumulation when built
+  with `-march=native`).
+
+The C++17 kernel can be pre-built with `build_initial_state_kernel(...)`,
+selected explicitly via `DEEPXTB_INITIAL_STATE_KERNEL_LIBRARY`, or built on
+demand into a content-addressed cache when `auto_build=True`. When
+`auto_build=False` and no compiled library is present, loading fails closed
+without falling back to NumPy. Both `fp64` and `fp32` inner-kernel modes return
+strict `float64` `GFN2SCCState` objects with exact `float64` zero-sum shell
+charge projection.

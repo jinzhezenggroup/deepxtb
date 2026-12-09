@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -470,6 +471,7 @@ class LocalEquivariantInitialStateModel(nn.Module):
         )
         self.dipole_head = nn.Linear(hidden_dim, 1, bias=False)
         self.quadrupole_head = nn.Linear(hidden_dim, 1, bias=False)
+        self._native_predictor_cache: tuple | None = None
         self.double()
 
     @staticmethod
@@ -741,6 +743,119 @@ class LocalEquivariantInitialStateModel(nn.Module):
         if not np.isfinite(values).all():
             raise ValueError("initial-state prediction is non-finite")
         return GFN2SCCState(structure, values)
+
+    def _native_weight_stamp(self) -> tuple[tuple[int, int, int], ...]:
+        tensors = [
+            self.centers,
+            self.embedding.weight,
+            self.atom_head[0].weight,
+            self.atom_head[0].bias,
+            self.atom_head[2].weight,
+            self.atom_head[2].bias,
+            self.dipole_head.weight,
+            self.quadrupole_head.weight,
+        ]
+        for layer in self.layers:
+            tensors.extend((
+                layer.edge_mlp[0].weight,
+                layer.edge_mlp[0].bias,
+                layer.edge_mlp[2].weight,
+                layer.edge_mlp[2].bias,
+                layer.mix_u.weight,
+                layer.mix_w.weight,
+                layer.mix_A.weight,
+                layer.mix_B.weight,
+                layer.update_mlp[0].weight,
+                layer.update_mlp[0].bias,
+                layer.update_mlp[2].weight,
+                layer.update_mlp[2].bias,
+            ))
+        return tuple(
+            (id(tensor), int(tensor.data_ptr()), int(tensor._version))
+            for tensor in tensors
+        )
+
+    def invalidate_cpu_native_cache(self) -> None:
+        """Release any cached C++ inference plan owned by this model."""
+
+        cached = self._native_predictor_cache
+        self._native_predictor_cache = None
+        if cached is not None:
+            cached[1].close()
+
+    def compile_cpu_native(
+        self,
+        *,
+        precision: str = "fp64",
+        library_path: str | Path | None = None,
+        auto_build: bool = True,
+        cxx: str | None = None,
+        march_native: bool = True,
+    ):
+        """Compile a frozen C++17 fused CPU inference handle for repeated calls."""
+
+        from .initial_state_native import CompiledLocalEquivariantPredictor
+
+        return CompiledLocalEquivariantPredictor(
+            self,
+            precision=precision,
+            library_path=library_path,
+            auto_build=auto_build,
+            cxx=cxx,
+            march_native=march_native,
+        )
+
+    def predict_cpu_native(
+        self,
+        structure: StructureInput,
+        *,
+        precision: str = "fp64",
+        library_path: str | Path | None = None,
+        auto_build: bool = True,
+        cxx: str | None = None,
+        march_native: bool = True,
+    ) -> GFN2SCCState:
+        """Evaluate the frozen CPU FP64 model via the fused C++17 kernel.
+
+        Caches the packed native plan across repeated calls and automatically
+        rebuilds it if model parameters/buffers change version or storage, or
+        if ``precision`` / library options change. Never falls back silently to
+        NumPy if the C++ kernel cannot be built or loaded.
+        """
+
+        weight = self.embedding.weight
+        if (
+            self.training
+            or weight.device.type != "cpu"
+            or weight.dtype != torch.float64
+        ):
+            raise ValueError(
+                "compiled native prediction requires an eval-mode CPU FP64 model"
+            )
+        lib_key = None if library_path is None else os.fspath(library_path)
+        key = (
+            precision,
+            lib_key,
+            cxx,
+            bool(march_native),
+            self._native_weight_stamp(),
+        )
+        cached = self._native_predictor_cache
+        if cached is None or cached[0] != key or cached[1].closed:
+            if cached is not None:
+                cached[1].close()
+                self._native_predictor_cache = None
+            predictor = self.compile_cpu_native(
+                precision=precision,
+                library_path=library_path,
+                auto_build=auto_build,
+                cxx=cxx,
+                march_native=march_native,
+            )
+            self._native_predictor_cache = (key, predictor)
+        else:
+            predictor = cached[1]
+        return predictor.predict(structure)
 
 
 InitialStateModel = GeometricInitialStateModel | LocalEquivariantInitialStateModel
