@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 from deepxtb import GFN2SCCState, StructureInput
-from deepxtb.initial_state_model import GeometricInitialStateModel
+from deepxtb.initial_state_model import (
+    GeometricInitialStateModel,
+    LocalEquivariantInitialStateModel,
+    make_initial_state_model,
+)
 
 
 def water() -> StructureInput:
@@ -101,3 +106,126 @@ def test_unsupported_elements_fail_closed(numbers: np.ndarray) -> None:
     structure = StructureInput(numbers, np.zeros((numbers.size, 3)))
     with pytest.raises(ValueError, match="H/C/N/O"):
         GeometricInitialStateModel()(structure)
+    with pytest.raises(ValueError, match="H/C/N/O"):
+        LocalEquivariantInitialStateModel()(structure)
+
+
+def test_local_equivariant_preserves_o3_permutation_charge_and_traceless() -> None:
+    torch.manual_seed(11)
+    structure = StructureInput(
+        np.array([6, 8, 1, 1]),
+        np.array([
+            [0.0, 0.0, 0.0],
+            [2.28, 0.0, 0.0],
+            [-1.1, 1.75, 0.15],
+            [-1.05, -1.72, -0.22],
+        ]),
+    )
+    model = LocalEquivariantInitialStateModel(
+        hidden_dim=8, radial_centers=6, num_layers=3, cutoff=8.0
+    )
+    assert model.architecture == "local-equivariant-v1"
+    predicted = model.predict(structure)
+    assert predicted.values.dtype == np.dtype(np.float64)
+    assert np.isfinite(predicted.values).all()
+    charge, dipole, quadrupole = unpack(predicted.values, structure)
+    assert np.sum(charge) == pytest.approx(0.0, abs=1e-14)
+    traces = quadrupole[:, 0] + quadrupole[:, 2] + quadrupole[:, 5]
+    np.testing.assert_allclose(traces, 0.0, atol=1e-14, rtol=0)
+
+    # Translation invariance.
+    shifted = StructureInput(
+        structure.atomic_numbers, structure.positions + [3.5, -1.2, 7.0]
+    )
+    np.testing.assert_allclose(
+        model.predict(shifted).values, predicted.values, atol=1e-12, rtol=0
+    )
+
+    def matrix(values: np.ndarray) -> np.ndarray:
+        return np.stack([
+            np.array([
+                [v[0], v[1], v[3]],
+                [v[1], v[2], v[4]],
+                [v[3], v[4], v[5]],
+            ])
+            for v in values
+        ])
+
+    # Proper rotation (det = +1) and improper reflection (det = -1).
+    theta = 0.71
+    proper = np.array([
+        [np.cos(theta), -np.sin(theta), 0.0],
+        [np.sin(theta), np.cos(theta), 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    improper = proper @ np.diag([-1.0, 1.0, 1.0])
+    q_mat = matrix(quadrupole)
+    for transform in (proper, improper):
+        rotated = StructureInput(
+            structure.atomic_numbers, structure.positions @ transform.T
+        )
+        r_charge, r_dipole, r_quad = unpack(model.predict(rotated).values, rotated)
+        np.testing.assert_allclose(r_charge, charge, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(r_dipole, dipole @ transform.T, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(
+            matrix(r_quad), transform @ q_mat @ transform.T, atol=1e-10, rtol=0
+        )
+
+    # Atom permutation equivariance (C:2, O:2, H:1, H:1 -> [2, 0, 3, 1]).
+    permutation = np.array([2, 0, 3, 1])
+    permuted = StructureInput(
+        structure.atomic_numbers[permutation], structure.positions[permutation]
+    )
+    p_charge, p_dipole, p_quad = unpack(model.predict(permuted).values, permuted)
+    shell_indices = np.array([4, 0, 1, 5, 2, 3])
+    np.testing.assert_allclose(p_charge, charge[shell_indices], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(p_dipole, dipole[permutation], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(p_quad, quadrupole[permutation], atol=1e-12, rtol=0)
+
+
+def test_local_equivariant_cutoff_isolates_distant_fragments() -> None:
+    torch.manual_seed(5)
+    model = LocalEquivariantInitialStateModel(
+        hidden_dim=8, radial_centers=6, num_layers=3, cutoff=6.0
+    )
+    water_xyz = np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [-0.3, 1.2, 0.0]])
+    near_far_a = StructureInput(
+        np.array([8, 1, 1, 6, 8]),
+        np.vstack([water_xyz, [[25.0, 0.0, 0.0], [27.2, 0.0, 0.0]]]),
+    )
+    near_far_b = StructureInput(
+        np.array([8, 1, 1, 6, 8]),
+        np.vstack([water_xyz, [[45.0, 10.0, -5.0], [47.2, 10.0, -5.0]]]),
+    )
+    _, dip_a, quad_a = unpack(model.predict(near_far_a).values, near_far_a)
+    _, dip_b, quad_b = unpack(model.predict(near_far_b).values, near_far_b)
+    np.testing.assert_allclose(dip_a[:3], dip_b[:3], atol=1e-13, rtol=0)
+    np.testing.assert_allclose(quad_a[:3], quad_b[:3], atol=1e-13, rtol=0)
+
+
+def test_local_equivariant_gradients_are_finite_at_symmetric_geometry() -> None:
+    torch.manual_seed(3)
+    methane = StructureInput(
+        np.array([6, 1, 1, 1, 1]),
+        np.array([
+            [0.0, 0.0, 0.0],
+            [1.19, 1.19, 1.19],
+            [1.19, -1.19, -1.19],
+            [-1.19, 1.19, -1.19],
+            [-1.19, -1.19, 1.19],
+        ]),
+    )
+    model = make_initial_state_model(
+        "local-equivariant-v1",
+        hidden_dim=8,
+        radial_centers=6,
+        num_layers=3,
+        cutoff=8.0,
+    )
+    output = model(methane)
+    loss = output.values.square().mean()
+    loss.backward()
+    for name, param in model.named_parameters():
+        assert param.grad is not None, f"missing gradient for {name}"
+        assert torch.isfinite(param.grad).all(), f"non-finite gradient for {name}"
+        assert param.grad.dtype == torch.float64

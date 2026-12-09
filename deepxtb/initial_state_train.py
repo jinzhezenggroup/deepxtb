@@ -21,11 +21,12 @@ from .initial_state_bundle import (
     save_initial_state_bundle,
 )
 from .initial_state_model import (
-    GeometricInitialStateModel,
     IndexedSupervisedStateFrame,
+    InitialStateModel,
     SupervisedStateDataset,
     SupervisedStateFrame,
     index_supervised_states,
+    make_initial_state_model,
 )
 from .prediction import canonical_hash, file_hash
 
@@ -96,7 +97,7 @@ def _normalization(frames: tuple[StateFrame, ...]) -> list[float]:
 
 
 def _loss(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frame: StateFrame,
     scale: torch.Tensor,
 ) -> torch.Tensor:
@@ -115,7 +116,7 @@ def _loss(
 
 @torch.no_grad()
 def _mean_loss(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frames: tuple[StateFrame, ...], scale: torch.Tensor,
 ) -> float:
     if not frames:
@@ -127,7 +128,7 @@ def _mean_loss(
 
 @torch.no_grad()
 def _metrics(
-    model: GeometricInitialStateModel,
+    model: InitialStateModel,
     frames: tuple[StateFrame, ...],
 ) -> dict:
     if not frames:
@@ -219,6 +220,26 @@ def _load_checkpoint(target: Path, identity_sha256: str,
     return payload
 
 
+def _scheduled_learning_rate(
+    base_lr: float,
+    *,
+    epoch: int,
+    total_epochs: int,
+    schedule: str,
+) -> float:
+    """Return the deterministic learning rate for one 1-based epoch."""
+
+    if schedule == "constant" or total_epochs <= 1:
+        return float(base_lr)
+    if schedule == "cosine":
+        progress = (epoch - 1) / (total_epochs - 1)
+        min_lr = 0.01 * float(base_lr)
+        return min_lr + 0.5 * (float(base_lr) - min_lr) * (
+            1.0 + math.cos(math.pi * progress)
+        )
+    raise ValueError(f"unsupported lr_schedule: {schedule!r}")
+
+
 def run_training(
     geometry_manifest: str | Path,
     label_manifest: str | Path,
@@ -231,6 +252,11 @@ def run_training(
     seed: int = 17,
     hidden_dim: int = 32,
     radial_centers: int = 16,
+    architecture: str = "baseline-v1",
+    num_layers: int = 3,
+    cutoff: float = 10.0,
+    grad_clip: float | None = None,
+    lr_schedule: str = "constant",
     batch_size: int = 16,
     shuffle: bool = True,
     checkpoint_every: int = 100,
@@ -260,6 +286,21 @@ def run_training(
         not math.isfinite(learning_rate) or learning_rate <= 0
     ):
         raise ValueError("learning_rate must be finite and positive")
+    if architecture == "baseline":
+        architecture = "baseline-v1"
+    if architecture not in {"baseline-v1", "local-equivariant-v1"}:
+        raise ValueError(
+            "architecture must be 'baseline-v1' or 'local-equivariant-v1'"
+        )
+    if grad_clip is not None and (
+        not isinstance(grad_clip, (float, int))
+        or isinstance(grad_clip, bool)
+        or not math.isfinite(grad_clip)
+        or grad_clip <= 0
+    ):
+        raise ValueError("grad_clip must be a finite positive number")
+    if lr_schedule not in {"constant", "cosine"}:
+        raise ValueError("lr_schedule must be 'constant' or 'cosine'")
     try:
         selected = torch.device(device)
     except (RuntimeError, ValueError) as error:
@@ -284,8 +325,12 @@ def run_training(
         target.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    model = GeometricInitialStateModel(
-        hidden_dim=hidden_dim, radial_centers=radial_centers
+    model = make_initial_state_model(
+        architecture,
+        hidden_dim=hidden_dim,
+        radial_centers=radial_centers,
+        num_layers=num_layers,
+        cutoff=cutoff,
     ).to(selected)
     parameter = next(model.parameters())
     if parameter.device.type != "cuda" or parameter.dtype != torch.float64:
@@ -318,6 +363,14 @@ def run_training(
         "checkpoint_every": checkpoint_every,
         "normalization": scales,
     }
+    if architecture != "baseline-v1":
+        optimization_contract["architecture"] = architecture
+        optimization_contract["num_layers"] = num_layers
+        optimization_contract["cutoff"] = float(cutoff)
+    if grad_clip is not None:
+        optimization_contract["grad_clip"] = float(grad_clip)
+    if lr_schedule != "constant":
+        optimization_contract["lr_schedule"] = lr_schedule
     contract_hash = canonical_hash(optimization_contract)
     if resume:
         saved = _load_checkpoint(target, contract_hash, train_count)
@@ -343,6 +396,14 @@ def run_training(
         accumulated_loss = 0.0
     for epoch in range(start_epoch, epochs + 1):
         model.train()
+        epoch_lr = _scheduled_learning_rate(
+            float(learning_rate),
+            epoch=epoch,
+            total_epochs=epochs,
+            schedule=lr_schedule,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = epoch_lr
         if not permutation:
             permutation = (torch.randperm(train_count, generator=sampler).tolist()
                            if shuffle else list(range(train_count)))
@@ -361,6 +422,8 @@ def run_training(
                 for item in model.parameters()
             ):
                 raise ValueError(f"training gradient is invalid at epoch {epoch}")
+            if grad_clip is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip))
             before_update = [item.detach().clone() for item in model.parameters()]
             optimizer.step()
             if any(not torch.isfinite(item).all() for item in model.parameters()):
@@ -468,6 +531,9 @@ def run_training(
         "optimization": {
             "epochs": epochs, "learning_rate": float(learning_rate),
             "optimizer": "Adam", "selection": "minimum_validation_loss",
+            "architecture": architecture,
+            "lr_schedule": lr_schedule,
+            "grad_clip": float(grad_clip) if grad_clip is not None else None,
             "batch_size": batch_size, "shuffle": shuffle,
             "checkpoint_every_updates": checkpoint_every,
             "optimizer_updates": updates,
@@ -541,6 +607,17 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--radial-centers", type=int, default=16)
+    parser.add_argument(
+        "--architecture",
+        choices=("baseline-v1", "local-equivariant-v1"),
+        default="baseline-v1",
+    )
+    parser.add_argument("--num-layers", type=int, default=3)
+    parser.add_argument("--cutoff", type=float, default=10.0)
+    parser.add_argument("--grad-clip", type=float, default=None)
+    parser.add_argument(
+        "--lr-schedule", choices=("constant", "cosine"), default="constant"
+    )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--no-shuffle", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=100,
@@ -556,6 +633,9 @@ def main() -> int:
         code_commit=args.code_commit, device=args.device, epochs=args.epochs,
         learning_rate=args.learning_rate, seed=args.seed,
         hidden_dim=args.hidden_dim, radial_centers=args.radial_centers,
+        architecture=args.architecture, num_layers=args.num_layers,
+        cutoff=args.cutoff, grad_clip=args.grad_clip,
+        lr_schedule=args.lr_schedule,
         batch_size=args.batch_size, shuffle=not args.no_shuffle,
         checkpoint_every=args.checkpoint_every, resume=args.resume,
         stop_after_epoch=args.stop_after_epoch,

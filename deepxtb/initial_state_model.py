@@ -8,6 +8,7 @@ use bohr, e*bohr and e*bohr**2 respectively.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -206,6 +207,8 @@ class GeometricInitialStateModel(nn.Module):
     The model uses no SCC density, default guess, label, or native call.
     """
 
+    architecture = "baseline-v1"
+
     def __init__(self, *, hidden_dim: int = 32, radial_centers: int = 16) -> None:
         super().__init__()
         if hidden_dim < 1 or radial_centers < 1:
@@ -281,3 +284,273 @@ class GeometricInitialStateModel(nn.Module):
         """Create a geometry-bound native state from a single new structure."""
 
         return self(structure).to_native(structure)
+
+
+class _EquivariantInteractionBlock(nn.Module):
+    """One local O(3)-equivariant L=0,1,2 message-passing and mixing layer."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        radial_centers: int,
+        *,
+        propagate_tensors: bool,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.propagate_tensors = propagate_tensors
+        edge_out = 5 * hidden_dim if propagate_tensors else 3 * hidden_dim
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(2 * hidden_dim + radial_centers, 2 * hidden_dim),
+            nn.SiLU(),
+            nn.Linear(2 * hidden_dim, edge_out),
+        )
+        self.mix_u = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.mix_w = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.mix_A = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.mix_B = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.update_mlp = nn.Sequential(
+            nn.Linear(5 * hidden_dim, 2 * hidden_dim),
+            nn.SiLU(),
+            nn.Linear(2 * hidden_dim, 5 * hidden_dim),
+        )
+
+    def forward(
+        self,
+        s: torch.Tensor,
+        v: torch.Tensor,
+        t: torch.Tensor,
+        radial: torch.Tensor,
+        envelope: torch.Tensor,
+        direction: torch.Tensor,
+        traceless_dyad: torch.Tensor,
+        identity: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        natom = s.shape[0]
+        h = self.hidden_dim
+        edge_in = torch.cat((
+            s[:, None, :].expand(-1, natom, -1),
+            s[None, :, :].expand(natom, -1, -1),
+            radial,
+        ), dim=-1)
+        edge_out = self.edge_mlp(edge_in) * (envelope[..., None] / 4.0)
+        if self.propagate_tensors:
+            m_s, g_v_dir, g_v_prop, g_t_dir, g_t_prop = edge_out.split(h, dim=-1)
+            dv_msg = torch.einsum("ijh,ijc->ich", g_v_dir, direction) + torch.einsum(
+                "ijh,jch->ich", g_v_prop, v
+            )
+            dt_msg = torch.einsum(
+                "ijh,ijcd->icdh", g_t_dir, traceless_dyad
+            ) + torch.einsum("ijh,jcdh->icdh", g_t_prop, t)
+        else:
+            m_s, g_v_dir, g_t_dir = edge_out.split(h, dim=-1)
+            dv_msg = torch.einsum("ijh,ijc->ich", g_v_dir, direction)
+            dt_msg = torch.einsum("ijh,ijcd->icdh", g_t_dir, traceless_dyad)
+
+        s = s + m_s.sum(dim=1)
+        v = v + dv_msg
+        t = t + dt_msg
+
+        u = self.mix_u(v)
+        w = self.mix_w(v)
+        a_mat = self.mix_A(t)
+        b_mat = self.mix_B(t)
+
+        u_sq = u.square().sum(dim=1)
+        w_sq = w.square().sum(dim=1)
+        a_sq = a_mat.square().sum(dim=(1, 2))
+        b_sq = b_mat.square().sum(dim=(1, 2))
+
+        v_norm = torch.sqrt(w_sq + 1e-12) - 1e-6
+        t_norm = torch.sqrt(b_sq + 1e-12) - 1e-6
+        uv_scale = torch.sqrt(u_sq + w_sq + 1.0)
+        ab_scale = torch.sqrt(a_sq + b_sq + 1.0)
+        uv_dot = (u * w).sum(dim=1) / uv_scale
+        ab_dot = (a_mat * b_mat).sum(dim=(1, 2)) / ab_scale
+
+        gates = self.update_mlp(
+            torch.cat((s, v_norm, t_norm, uv_dot, ab_dot), dim=-1)
+        )
+        ds, a_vv, a_vt, a_tt, a_tv = gates.split(h, dim=-1)
+
+        a_norm_scale = torch.sqrt(a_sq + 1.0)
+        t_contract_v = torch.einsum(
+            "icdh,idh->ich", a_mat / a_norm_scale[:, None, None, :], w
+        )
+        uw = 0.5 * (
+            u[:, :, None, :] * w[:, None, :, :]
+            + w[:, :, None, :] * u[:, None, :, :]
+        )
+        uw_trace = uw[:, 0, 0, :] + uw[:, 1, 1, :] + uw[:, 2, 2, :]
+        uw_traceless = (
+            uw - (uw_trace[:, None, None, :] / 3.0) * identity[None, :, :, None]
+        )
+        v_outer_v = uw_traceless / uv_scale[:, None, None, :]
+
+        s = s + ds
+        v = v + a_vv[:, None, :] * u + a_vt[:, None, :] * t_contract_v
+        t = t + a_tt[:, None, None, :] * a_mat + a_tv[:, None, None, :] * v_outer_v
+        return s, v, t
+
+
+class LocalEquivariantInitialStateModel(nn.Module):
+    """Local cutoff O(3)-equivariant L=0,1,2 model for reduced GFN2 states.
+
+    Fixes the unnormalized-displacement, missing-cutoff, 0-hop multipole, and
+    1/(N-1) pooling limitations of baseline-v1 while keeping baseline-v1 intact
+    for historical replay. Outputs conserve total shell charge and produce
+    strictly symmetric, traceless atomic quadrupoles.
+    """
+
+    architecture = "local-equivariant-v1"
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int = 32,
+        radial_centers: int = 16,
+        num_layers: int = 3,
+        cutoff: float = 10.0,
+    ) -> None:
+        super().__init__()
+        if type(hidden_dim) is not int or hidden_dim < 1:
+            raise ValueError("hidden_dim must be a positive integer")
+        if type(radial_centers) is not int or radial_centers < 1:
+            raise ValueError("radial_centers must be a positive integer")
+        if type(num_layers) is not int or num_layers < 1:
+            raise ValueError("num_layers must be a positive integer")
+        if (
+            not isinstance(cutoff, (int, float))
+            or isinstance(cutoff, bool)
+            or not math.isfinite(cutoff)
+            or cutoff <= 0.5
+        ):
+            raise ValueError("cutoff must be a finite number greater than 0.5 bohr")
+        self.hidden_dim = hidden_dim
+        self.radial_centers = radial_centers
+        self.num_layers = num_layers
+        self.cutoff = float(cutoff)
+        self.radial_width = (
+            (self.cutoff - 0.5) / max(radial_centers - 1, 1)
+            if radial_centers > 1
+            else 1.5
+        )
+        self.register_buffer(
+            "centers", torch.linspace(0.5, self.cutoff, radial_centers)
+        )
+        self.embedding = nn.Embedding(9, hidden_dim)
+        self.layers = nn.ModuleList([
+            _EquivariantInteractionBlock(
+                hidden_dim,
+                radial_centers,
+                propagate_tensors=(layer_index > 0),
+            )
+            for layer_index in range(num_layers)
+        ])
+        self.atom_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2),
+        )
+        self.dipole_head = nn.Linear(hidden_dim, 1, bias=False)
+        self.quadrupole_head = nn.Linear(hidden_dim, 1, bias=False)
+        self.double()
+
+    @staticmethod
+    def _validate_structure(structure: StructureInput) -> list[int]:
+        if not isinstance(structure, StructureInput):
+            raise TypeError("structure must be StructureInput")
+        if structure.charge != 0 or structure.multiplicity != 1:
+            raise ValueError("initial-state predictor requires a neutral singlet")
+        numbers = [int(z) for z in structure.atomic_numbers]
+        if any(z not in _SHELLS for z in numbers):
+            raise ValueError("initial-state predictor supports only H/C/N/O")
+        return numbers
+
+    def forward(self, structure: StructureInput) -> PredictedState:
+        numbers = self._validate_structure(structure)
+        parameter = next(self.parameters())
+        device, dtype = parameter.device, parameter.dtype
+        natom = len(numbers)
+        z = torch.as_tensor(numbers, dtype=torch.long, device=device)
+        xyz = torch.as_tensor(
+            np.asarray(structure.positions).copy(), dtype=dtype, device=device
+        )
+        displacement = xyz[None, :, :] - xyz[:, None, :]
+        distance2 = displacement.square().sum(dim=-1)
+        distance = torch.sqrt(distance2 + 1e-24)
+        mask = ~torch.eye(natom, dtype=torch.bool, device=device)
+        within = mask & (distance < self.cutoff)
+        clamped = distance.clamp(max=self.cutoff)
+        envelope = torch.where(
+            within,
+            0.5 * (1.0 + torch.cos(math.pi * clamped / self.cutoff)),
+            torch.zeros_like(distance),
+        )
+        direction = (displacement / distance[..., None]) * mask[..., None]
+        identity = torch.eye(3, dtype=dtype, device=device)
+        traceless_dyad = (
+            direction[..., :, None] * direction[..., None, :]
+            - identity[None, None, :, :] / 3.0
+        ) * mask[..., None, None]
+        radial_arg = (distance[..., None] - self.centers) / self.radial_width
+        radial = torch.exp(-radial_arg.square()) * envelope[..., None]
+
+        s = self.embedding(z)
+        v = torch.zeros((natom, 3, self.hidden_dim), dtype=dtype, device=device)
+        t = torch.zeros((natom, 3, 3, self.hidden_dim), dtype=dtype, device=device)
+        for layer in self.layers:
+            s, v, t = layer(
+                s, v, t, radial, envelope, direction, traceless_dyad, identity
+            )
+
+        atoms = self.atom_head(s)
+        charges = torch.cat(tuple(
+            atoms[i, :_SHELLS[number]] for i, number in enumerate(numbers)
+        ))
+        charges = charges - charges.mean()
+        dipoles = self.dipole_head(v).squeeze(-1)
+        quadrupoles = self.quadrupole_head(t).squeeze(-1)
+        six = quadrupoles[:, (0, 0, 1, 0, 1, 2), (0, 1, 1, 2, 2, 2)]
+        values = torch.cat((charges, dipoles.flatten(), six.flatten()))
+        if not torch.isfinite(values).all():
+            raise ValueError("initial-state prediction is non-finite")
+        return PredictedState(
+            values, int(charges.numel()), _geometry_digest(structure)
+        )
+
+    @torch.no_grad()
+    def predict(self, structure: StructureInput) -> GFN2SCCState:
+        """Create a geometry-bound native state from a single new structure."""
+
+        return self(structure).to_native(structure)
+
+
+InitialStateModel = GeometricInitialStateModel | LocalEquivariantInitialStateModel
+
+
+def make_initial_state_model(
+    architecture: str = "baseline-v1",
+    *,
+    hidden_dim: int = 32,
+    radial_centers: int = 16,
+    num_layers: int = 3,
+    cutoff: float = 10.0,
+) -> InitialStateModel:
+    """Construct one explicitly named initial-state architecture."""
+
+    if architecture in {"baseline", "baseline-v1"}:
+        return GeometricInitialStateModel(
+            hidden_dim=hidden_dim, radial_centers=radial_centers
+        )
+    if architecture == "local-equivariant-v1":
+        return LocalEquivariantInitialStateModel(
+            hidden_dim=hidden_dim,
+            radial_centers=radial_centers,
+            num_layers=num_layers,
+            cutoff=cutoff,
+        )
+    raise ValueError(
+        "unsupported initial-state architecture: "
+        f"{architecture!r}; expected 'baseline-v1' or 'local-equivariant-v1'"
+    )

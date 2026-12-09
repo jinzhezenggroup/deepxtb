@@ -100,3 +100,37 @@ timing belong to [the paired evaluation protocol](learned-scc-initial-state-eval
 The measured 1,090-frame CUDA FP64 pilot, epoch-boundary restart comparison,
 held-out block errors and resource extrapolation for Issue #136 are recorded
 in [the pilot report](issue136-gpu-pilot.md).
+
+## Experimental local equivariant architecture
+
+The historical `baseline-v1` model remains the default and its source and
+bundle format are preserved for replay. An opt-in `local-equivariant-v1`
+candidate (`LocalEquivariantInitialStateModel`) addresses four structural
+limitations observed in `baseline-v1`:
+
+- unit direction vectors and traceless unit dyads with a smooth cosine cutoff
+  envelope (`--cutoff`, default `10.0` bohr) instead of unnormalized
+  displacements without distance decay;
+- multi-layer `L=0,1,2` Cartesian equivariant message passing and on-site
+  scalar/vector/tensor coupling (`--num-layers`, default `3`) so dipoles and
+  quadrupoles use multi-hop chemical environments rather than 0-hop raw pairs;
+- fixed local aggregation scaling rather than `1 / (natom - 1)` global
+  averaging;
+- strictly symmetric, traceless atomic quadrupoles by construction, matching
+  GFN2 v1 reduced-state labels.
+
+Training also exposes opt-in `--grad-clip` and `--lr-schedule cosine` (default
+`constant`, `grad_clip=None` so historical baseline runs remain unchanged).
+
+```bash
+uv run --locked --no-sync python -m deepxtb.initial_state_train \
+  GEOMETRY/manifest.json LABELS/manifest.json \
+  --output OUTPUT --code-commit EXACT_SHA \
+  --device cuda:0 --architecture local-equivariant-v1 \
+  --num-layers 3 --cutoff 10.0 --grad-clip 1.0 --lr-schedule cosine
+```
+
+Unit tests verify finiteness, charge conservation, traceless quadrupoles,
+proper and improper `O(3)` equivariance, atom-permutation equivariance,
+cutoff isolation and bundle reload. Accuracy and SCC speedup require real
+held-out GPU training and paired native evaluation on n4.
