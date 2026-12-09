@@ -42,10 +42,12 @@ from .initial_state_bundle import (
 )
 from .initial_state_model import (
     GeometricInitialStateModel,
+    LocalEquivariantInitialStateModel,
     PredictedState,
     SupervisedStateDataset,
     SupervisedStateFrame,
     load_supervised_states,
+    make_initial_state_model,
 )
 from .model import CorrectionResult, DeepXTBDPA4Model
 from .native_bridge import (
@@ -112,6 +114,7 @@ __all__ = [
     "GFN2SCCIOResult",
     "GFN2SCCState",
     "GeometricInitialStateModel",
+    "LocalEquivariantInitialStateModel",
     "NATIVE_ABI_VERSION",
     "NativeABICheck",
     "NativeLibraryError",
@@ -147,6 +150,7 @@ __all__ = [
     "load_reference_dataset",
     "load_reference_frames",
     "make_charge_spin_descriptor",
+    "make_initial_state_model",
     "native_library_environment",
     "inspect_native_library",
     "load_native_library",
