@@ -43,6 +43,7 @@ from .initial_state_bundle import (
 from .initial_state_model import (
     GeometricInitialStateModel,
     LocalEquivariantInitialStateModel,
+    LocalEquivariantV2InitialStateModel,
     PredictedState,
     SupervisedStateDataset,
     SupervisedStateFrame,
@@ -127,6 +128,7 @@ __all__ = [
     "GFN2SCCState",
     "GeometricInitialStateModel",
     "LocalEquivariantInitialStateModel",
+    "LocalEquivariantV2InitialStateModel",
     "NATIVE_ABI_VERSION",
     "NativeABICheck",
     "NativeLibraryError",

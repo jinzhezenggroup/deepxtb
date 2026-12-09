@@ -26,7 +26,7 @@
 
 namespace {
 
-constexpr int32_t kAbiVersion = 1;
+constexpr int32_t kAbiVersion = 2;
 constexpr int32_t kStatusOk = 0;
 constexpr int32_t kStatusInvalidArg = -1;
 constexpr int32_t kStatusUnsupportedElement = -2;
@@ -487,6 +487,26 @@ struct PackedLayer {
 };
 
 template <typename T>
+struct PackedLRBlock {
+  int32_t lr_channels = 0;
+  int32_t n_unscreened = 0;
+  std::vector<T> charge_w_T;   // (H, M)
+  std::vector<T> charge_b;     // (M,)
+  std::vector<T> sigma2;       // (M,)
+  std::vector<T> kappa;        // (M,)
+  std::vector<T> s_w0_T;       // (H + M, H)
+  std::vector<T> s_b0;         // (H,)
+  std::vector<T> s_w2_T;       // (H, H)
+  std::vector<T> s_b2;         // (H,)
+  std::vector<T> v_proj_T;     // (M, H)
+  std::vector<T> v_gate_w_T;   // (H, H)
+  std::vector<T> v_gate_b;     // (H,)
+  std::vector<T> t_proj_T;     // (M, H)
+  std::vector<T> t_gate_w_T;   // (H, H)
+  std::vector<T> t_gate_b;     // (H,)
+};
+
+template <typename T>
 struct ScratchWorkspace {
   std::vector<T> xyz;
   std::vector<int32_t> pair_i;
@@ -522,18 +542,33 @@ struct ScratchWorkspace {
   std::vector<T> gates;
   std::vector<T> atom_hid;
   std::vector<T> atoms_out;
+  // Long-range electrostatic scratch (v2 only)
+  std::vector<T> lr_q;
+  std::vector<T> lr_phi;
+  std::vector<T> lr_efield;
+  std::vector<T> lr_efg6;
+  std::vector<T> lr_s_in;
+  std::vector<T> lr_s_hid;
+  std::vector<T> lr_s_delta;
+  std::vector<T> lr_v_gate;
+  std::vector<T> lr_t_gate;
+  std::vector<T> lr_dv;
+  std::vector<T> lr_dt6;
 };
 
 template <typename T>
 struct PackedModel {
+  bool is_v2 = false;
   int32_t hidden_dim = 0;
   int32_t radial_centers = 0;
   int32_t num_layers = 0;
+  int32_t lr_channels = 0;
   T cutoff = T(0);
   T inv_radial_width = T(0);
   std::vector<T> centers;
   std::vector<T> embedding;
   std::vector<PackedLayer<T>> layers;
+  std::vector<PackedLRBlock<T>> lr_layers;
   std::vector<T> atom_w0_T;
   std::vector<T> atom_b0;
   std::vector<T> atom_w2_T;
@@ -787,11 +822,16 @@ struct PackedModel {
                   ws.gates.data(), H5);
 
       apply_node_updates(natom, H);
+
+      if (is_v2 && layer_idx < static_cast<int32_t>(lr_layers.size())) {
+        apply_lr_block(natom, H, lr_layers[layer_idx]);
+      }
     }
 
     // 5. Readout heads + exact FP64 shell charge projection.
+    const int32_t atom_out_dim = is_v2 ? 4 : 2;
     ws.atom_hid.resize(static_cast<size_t>(natom) * H);
-    ws.atoms_out.resize(static_cast<size_t>(natom) * 2);
+    ws.atoms_out.resize(static_cast<size_t>(natom) * atom_out_dim);
     for (int32_t i = 0; i < natom; ++i) {
       std::memcpy(ws.atom_hid.data() + static_cast<size_t>(i) * H,
                   atom_b0.data(), static_cast<size_t>(H) * sizeof(T));
@@ -801,26 +841,53 @@ struct PackedModel {
     apply_silu_inplace(ws.atom_hid.data(), natom * H);
 
     for (int32_t i = 0; i < natom; ++i) {
-      ws.atoms_out[2 * i + 0] = atom_b2[0];
-      ws.atoms_out[2 * i + 1] = atom_b2[1];
-    }
-    gemm_acc<T>(natom, 2, H, ws.atom_hid.data(), H, atom_w2_T.data(), 2,
-                ws.atoms_out.data(), 2);
-
-    int32_t cursor = 0;
-    long double charge_sum = 0.0L;
-    for (int32_t i = 0; i < natom; ++i) {
-      const int32_t sh = shells_for_z(atomic_numbers[i]);
-      for (int32_t k = 0; k < sh; ++k) {
-        const double val = static_cast<double>(ws.atoms_out[2 * i + k]);
-        out_values[cursor++] = val;
-        charge_sum += static_cast<long double>(val);
+      for (int32_t d = 0; d < atom_out_dim; ++d) {
+        ws.atoms_out[static_cast<size_t>(i) * atom_out_dim + d] = atom_b2[d];
       }
     }
-    const double mean_charge =
-        static_cast<double>(charge_sum / static_cast<long double>(shell_count));
-    for (int32_t s_idx = 0; s_idx < shell_count; ++s_idx) {
-      out_values[s_idx] -= mean_charge;
+    gemm_acc<T>(natom, atom_out_dim, H, ws.atom_hid.data(), H, atom_w2_T.data(),
+                atom_out_dim, ws.atoms_out.data(), atom_out_dim);
+
+    if (!is_v2) {
+      int32_t cursor = 0;
+      long double charge_sum = 0.0L;
+      for (int32_t i = 0; i < natom; ++i) {
+        const int32_t sh = shells_for_z(atomic_numbers[i]);
+        for (int32_t k = 0; k < sh; ++k) {
+          const double val = static_cast<double>(ws.atoms_out[2 * i + k]);
+          out_values[cursor++] = val;
+          charge_sum += static_cast<long double>(val);
+        }
+      }
+      const double mean_charge =
+          static_cast<double>(charge_sum / static_cast<long double>(shell_count));
+      for (int32_t s_idx = 0; s_idx < shell_count; ++s_idx) {
+        out_values[s_idx] -= mean_charge;
+      }
+    } else {
+      int32_t cursor = 0;
+      long double charge_sum = 0.0L;
+      long double weight_sum = 0.0L;
+      std::vector<double> cap_w(static_cast<size_t>(shell_count));
+      for (int32_t i = 0; i < natom; ++i) {
+        const int32_t sh = shells_for_z(atomic_numbers[i]);
+        const size_t base = static_cast<size_t>(i) * 4;
+        for (int32_t k = 0; k < sh; ++k) {
+          const double qv = static_cast<double>(ws.atoms_out[base + k]);
+          const double cv = static_cast<double>(ws.atoms_out[base + 2 + k]);
+          const double sp =
+              std::log1p(std::exp(-std::abs(cv))) + (cv > 0.0 ? cv : 0.0) + 0.1;
+          out_values[cursor] = qv;
+          cap_w[cursor] = sp;
+          charge_sum += static_cast<long double>(qv);
+          weight_sum += static_cast<long double>(sp);
+          ++cursor;
+        }
+      }
+      const double ratio = static_cast<double>(charge_sum / weight_sum);
+      for (int32_t s_idx = 0; s_idx < shell_count; ++s_idx) {
+        out_values[s_idx] -= ratio * cap_w[s_idx];
+      }
     }
 
     double* dip_out = out_values + shell_count;
@@ -869,6 +936,10 @@ struct PackedModel {
                             T* __restrict t_acc) const noexcept;
   void compute_node_invariants(int32_t natom, int32_t H) noexcept;
   void apply_node_updates(int32_t natom, int32_t H) noexcept;
+  void accumulate_lr_pairs(int32_t natom,
+                           const PackedLRBlock<T>& lr) noexcept;
+  void apply_lr_block(int32_t natom, int32_t H,
+                      const PackedLRBlock<T>& lr) noexcept;
 };
 
 template <typename T>
@@ -1570,6 +1641,332 @@ void PackedModel<float>::apply_node_updates(int32_t natom, int32_t H) noexcept {
 #endif
 
 template <typename T>
+void PackedModel<T>::accumulate_lr_pairs(int32_t natom,
+                                         const PackedLRBlock<T>& lr) noexcept {
+  const int32_t M = lr.lr_channels;
+  const int32_t n_un = lr.n_unscreened;
+  const T one_third = T(1.0 / 3.0);
+  const T* xyz = ws.xyz.data();
+  const T* q = ws.lr_q.data();
+  T* phi = ws.lr_phi.data();
+  T* ef = ws.lr_efield.data();
+  T* efg = ws.lr_efg6.data();
+
+  for (int32_t i = 0; i < natom; ++i) {
+    const T xi = xyz[3 * i + 0];
+    const T yi = xyz[3 * i + 1];
+    const T zi = xyz[3 * i + 2];
+    const T* qi = q + static_cast<size_t>(i) * M;
+    T* phi_i = phi + static_cast<size_t>(i) * M;
+    T* ef_i = ef + static_cast<size_t>(i) * 3 * M;
+    T* efg_i = efg + static_cast<size_t>(i) * 6 * M;
+    for (int32_t j = i + 1; j < natom; ++j) {
+      const T rx = xyz[3 * j + 0] - xi;
+      const T ry = xyz[3 * j + 1] - yi;
+      const T rz = xyz[3 * j + 2] - zi;
+      const T r2 = rx * rx + ry * ry + rz * rz;
+      const T r2_3 = r2 * one_third;
+      const T d0 = rx * rx - r2_3;
+      const T d1 = rx * ry;
+      const T d2 = ry * ry - r2_3;
+      const T d3 = rx * rz;
+      const T d4 = ry * rz;
+      const T d5 = rz * rz - r2_3;
+
+      const T* qj = q + static_cast<size_t>(j) * M;
+      T* phi_j = phi + static_cast<size_t>(j) * M;
+      T* ef_j = ef + static_cast<size_t>(j) * 3 * M;
+      T* efg_j = efg + static_cast<size_t>(j) * 6 * M;
+
+      for (int32_t m = 0; m < M; ++m) {
+        const T rho = std::sqrt(r2 + lr.sigma2[m]);
+        const T inv_rho = T(1.0) / rho;
+        const T inv_rho2 = inv_rho * inv_rho;
+        T c0, c1, c2;
+        if (m < n_un) {
+          c0 = inv_rho;
+          c1 = c0 * inv_rho2;
+          c2 = T(3.0) * c1 * inv_rho2;
+        } else {
+          const T kr = lr.kappa[m] * rho;
+          c0 = std::exp(-kr) * inv_rho;
+          c1 = (T(1.0) + kr) * c0 * inv_rho2;
+          c2 = (T(3.0) + T(3.0) * kr + kr * kr) * c0 * inv_rho2 * inv_rho2;
+        }
+        const T qim = qi[m];
+        const T qjm = qj[m];
+        phi_i[m] += qjm * c0;
+        phi_j[m] += qim * c0;
+
+        const T w1i = qjm * c1;
+        const T w1j = qim * c1;
+        ef_i[0 * M + m] += w1i * rx;
+        ef_i[1 * M + m] += w1i * ry;
+        ef_i[2 * M + m] += w1i * rz;
+        ef_j[0 * M + m] -= w1j * rx;
+        ef_j[1 * M + m] -= w1j * ry;
+        ef_j[2 * M + m] -= w1j * rz;
+
+        const T w2i = qjm * c2;
+        const T w2j = qim * c2;
+        efg_i[0 * M + m] += w2i * d0;
+        efg_i[1 * M + m] += w2i * d1;
+        efg_i[2 * M + m] += w2i * d2;
+        efg_i[3 * M + m] += w2i * d3;
+        efg_i[4 * M + m] += w2i * d4;
+        efg_i[5 * M + m] += w2i * d5;
+        efg_j[0 * M + m] += w2j * d0;
+        efg_j[1 * M + m] += w2j * d1;
+        efg_j[2 * M + m] += w2j * d2;
+        efg_j[3 * M + m] += w2j * d3;
+        efg_j[4 * M + m] += w2j * d4;
+        efg_j[5 * M + m] += w2j * d5;
+      }
+    }
+  }
+}
+
+template <typename T>
+void PackedModel<T>::apply_lr_block(int32_t natom, int32_t H,
+                                    const PackedLRBlock<T>& lr) noexcept {
+  const int32_t M = lr.lr_channels;
+  const int32_t HM = H + M;
+
+  ws.lr_q.resize(static_cast<size_t>(natom) * M);
+  for (int32_t i = 0; i < natom; ++i) {
+    std::memcpy(ws.lr_q.data() + static_cast<size_t>(i) * M, lr.charge_b.data(),
+                static_cast<size_t>(M) * sizeof(T));
+  }
+  gemm_acc<T>(natom, M, H, ws.s.data(), H, lr.charge_w_T.data(), M,
+              ws.lr_q.data(), M);
+
+  // Project each latent monopole channel to zero net sum over the molecule.
+  for (int32_t m = 0; m < M; ++m) {
+    T sum = T(0);
+    for (int32_t i = 0; i < natom; ++i) sum += ws.lr_q[static_cast<size_t>(i) * M + m];
+    const T mean = sum / static_cast<T>(natom);
+    for (int32_t i = 0; i < natom; ++i) ws.lr_q[static_cast<size_t>(i) * M + m] -= mean;
+  }
+
+  ws.lr_phi.assign(static_cast<size_t>(natom) * M, T(0));
+  ws.lr_efield.assign(static_cast<size_t>(natom) * 3 * M, T(0));
+  ws.lr_efg6.assign(static_cast<size_t>(natom) * 6 * M, T(0));
+  accumulate_lr_pairs(natom, lr);
+
+  // s = s + s_mlp(cat(s, phi))
+  ws.lr_s_in.resize(static_cast<size_t>(natom) * HM);
+  for (int32_t i = 0; i < natom; ++i) {
+    T* dst = ws.lr_s_in.data() + static_cast<size_t>(i) * HM;
+    std::memcpy(dst, ws.s.data() + static_cast<size_t>(i) * H,
+                static_cast<size_t>(H) * sizeof(T));
+    std::memcpy(dst + H, ws.lr_phi.data() + static_cast<size_t>(i) * M,
+                static_cast<size_t>(M) * sizeof(T));
+  }
+  ws.lr_s_hid.resize(static_cast<size_t>(natom) * H);
+  for (int32_t i = 0; i < natom; ++i) {
+    std::memcpy(ws.lr_s_hid.data() + static_cast<size_t>(i) * H, lr.s_b0.data(),
+                static_cast<size_t>(H) * sizeof(T));
+  }
+  gemm_acc<T>(natom, H, HM, ws.lr_s_in.data(), HM, lr.s_w0_T.data(), H,
+              ws.lr_s_hid.data(), H);
+  apply_silu_inplace(ws.lr_s_hid.data(), natom * H);
+
+  ws.lr_s_delta.resize(static_cast<size_t>(natom) * H);
+  for (int32_t i = 0; i < natom; ++i) {
+    std::memcpy(ws.lr_s_delta.data() + static_cast<size_t>(i) * H, lr.s_b2.data(),
+                static_cast<size_t>(H) * sizeof(T));
+  }
+  gemm_acc<T>(natom, H, H, ws.lr_s_hid.data(), H, lr.s_w2_T.data(), H,
+              ws.lr_s_delta.data(), H);
+  axpy_add(ws.s.data(), ws.lr_s_delta.data(), natom * H);
+
+  // Polarizability gates depend on updated s.
+  ws.lr_v_gate.resize(static_cast<size_t>(natom) * H);
+  ws.lr_t_gate.resize(static_cast<size_t>(natom) * H);
+  for (int32_t i = 0; i < natom; ++i) {
+    std::memcpy(ws.lr_v_gate.data() + static_cast<size_t>(i) * H,
+                lr.v_gate_b.data(), static_cast<size_t>(H) * sizeof(T));
+    std::memcpy(ws.lr_t_gate.data() + static_cast<size_t>(i) * H,
+                lr.t_gate_b.data(), static_cast<size_t>(H) * sizeof(T));
+  }
+  gemm_acc<T>(natom, H, H, ws.s.data(), H, lr.v_gate_w_T.data(), H,
+              ws.lr_v_gate.data(), H);
+  gemm_acc<T>(natom, H, H, ws.s.data(), H, lr.t_gate_w_T.data(), H,
+              ws.lr_t_gate.data(), H);
+
+  ws.lr_dv.assign(static_cast<size_t>(natom) * 3 * H, T(0));
+  gemm_acc<T>(natom * 3, H, M, ws.lr_efield.data(), M, lr.v_proj_T.data(), H,
+              ws.lr_dv.data(), H);
+
+  ws.lr_dt6.assign(static_cast<size_t>(natom) * 6 * H, T(0));
+  gemm_acc<T>(natom * 6, H, M, ws.lr_efg6.data(), M, lr.t_proj_T.data(), H,
+              ws.lr_dt6.data(), H);
+
+  for (int32_t i = 0; i < natom; ++i) {
+    const T* vg = ws.lr_v_gate.data() + static_cast<size_t>(i) * H;
+    const T* tg = ws.lr_t_gate.data() + static_cast<size_t>(i) * H;
+    T* vi = ws.v.data() + static_cast<size_t>(i) * 3 * H;
+    const T* dvi = ws.lr_dv.data() + static_cast<size_t>(i) * 3 * H;
+    for (int32_t d = 0; d < 3; ++d) {
+      for (int32_t c = 0; c < H; ++c) vi[d * H + c] += vg[c] * dvi[d * H + c];
+    }
+    T* ti = ws.t6.data() + static_cast<size_t>(i) * 6 * H;
+    const T* dti = ws.lr_dt6.data() + static_cast<size_t>(i) * 6 * H;
+    for (int32_t q_idx = 0; q_idx < 6; ++q_idx) {
+      for (int32_t c = 0; c < H; ++c) {
+        ti[q_idx * H + c] += tg[c] * dti[q_idx * H + c];
+      }
+    }
+  }
+}
+
+#if DEEPXTB_HAS_AVX2
+template <>
+void PackedModel<float>::accumulate_lr_pairs(
+    int32_t natom, const PackedLRBlock<float>& lr) noexcept {
+  const int32_t M = lr.lr_channels;
+  const int32_t n_un = lr.n_unscreened;
+  const float one_third = 1.0f / 3.0f;
+  const float* xyz = ws.xyz.data();
+  const float* q = ws.lr_q.data();
+  float* phi = ws.lr_phi.data();
+  float* ef = ws.lr_efield.data();
+  float* efg = ws.lr_efg6.data();
+  const __m256 v_one = _mm256_set1_ps(1.0f);
+  const __m256 v_three = _mm256_set1_ps(3.0f);
+  const __m256 v_zero = _mm256_setzero_ps();
+
+  for (int32_t i = 0; i < natom; ++i) {
+    const float xi = xyz[3 * i + 0];
+    const float yi = xyz[3 * i + 1];
+    const float zi = xyz[3 * i + 2];
+    const float* qi = q + static_cast<size_t>(i) * M;
+    float* phi_i = phi + static_cast<size_t>(i) * M;
+    float* ef_i = ef + static_cast<size_t>(i) * 3 * M;
+    float* efg_i = efg + static_cast<size_t>(i) * 6 * M;
+
+    for (int32_t j = i + 1; j < natom; ++j) {
+      const float rx = xyz[3 * j + 0] - xi;
+      const float ry = xyz[3 * j + 1] - yi;
+      const float rz = xyz[3 * j + 2] - zi;
+      const float r2 = rx * rx + ry * ry + rz * rz;
+      const float r2_3 = r2 * one_third;
+      const float d0 = rx * rx - r2_3;
+      const float d1 = rx * ry;
+      const float d2 = ry * ry - r2_3;
+      const float d3 = rx * rz;
+      const float d4 = ry * rz;
+      const float d5 = rz * rz - r2_3;
+
+      const float* qj = q + static_cast<size_t>(j) * M;
+      float* phi_j = phi + static_cast<size_t>(j) * M;
+      float* ef_j = ef + static_cast<size_t>(j) * 3 * M;
+      float* efg_j = efg + static_cast<size_t>(j) * 6 * M;
+
+      const __m256 vr2 = _mm256_set1_ps(r2);
+      const __m256 vrx = _mm256_set1_ps(rx);
+      const __m256 vry = _mm256_set1_ps(ry);
+      const __m256 vrz = _mm256_set1_ps(rz);
+      const __m256 vd0 = _mm256_set1_ps(d0);
+      const __m256 vd1 = _mm256_set1_ps(d1);
+      const __m256 vd2 = _mm256_set1_ps(d2);
+      const __m256 vd3 = _mm256_set1_ps(d3);
+      const __m256 vd4 = _mm256_set1_ps(d4);
+      const __m256 vd5 = _mm256_set1_ps(d5);
+
+      int32_t m = 0;
+      for (; m + 8 <= M; m += 8) {
+        const __m256 vs2 = _mm256_loadu_ps(lr.sigma2.data() + m);
+        const __m256 vkap = _mm256_loadu_ps(lr.kappa.data() + m);
+        const __m256 rho2 = _mm256_add_ps(vr2, vs2);
+        const __m256 inv_rho = fast_rsqrt_nr_avx2(rho2);
+        const __m256 rho = _mm256_mul_ps(rho2, inv_rho);
+        const __m256 inv_rho2 = _mm256_mul_ps(inv_rho, inv_rho);
+        const __m256 kr = _mm256_mul_ps(vkap, rho);
+        const __m256 decay = fast_expf_avx2(_mm256_sub_ps(v_zero, kr));
+        const __m256 c0 = _mm256_mul_ps(decay, inv_rho);
+        const __m256 c1 =
+            _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(v_one, kr), c0), inv_rho2);
+        const __m256 poly =
+            _mm256_fmadd_ps(kr, kr, _mm256_fmadd_ps(v_three, kr, v_three));
+        const __m256 c2 = _mm256_mul_ps(
+            _mm256_mul_ps(poly, c0), _mm256_mul_ps(inv_rho2, inv_rho2));
+
+        const __m256 vqi = _mm256_loadu_ps(qi + m);
+        const __m256 vqj = _mm256_loadu_ps(qj + m);
+
+        _mm256_storeu_ps(phi_i + m, _mm256_fmadd_ps(vqj, c0, _mm256_loadu_ps(phi_i + m)));
+        _mm256_storeu_ps(phi_j + m, _mm256_fmadd_ps(vqi, c0, _mm256_loadu_ps(phi_j + m)));
+
+        const __m256 w1i = _mm256_mul_ps(vqj, c1);
+        const __m256 w1j = _mm256_mul_ps(vqi, c1);
+        _mm256_storeu_ps(ef_i + 0 * M + m, _mm256_fmadd_ps(w1i, vrx, _mm256_loadu_ps(ef_i + 0 * M + m)));
+        _mm256_storeu_ps(ef_i + 1 * M + m, _mm256_fmadd_ps(w1i, vry, _mm256_loadu_ps(ef_i + 1 * M + m)));
+        _mm256_storeu_ps(ef_i + 2 * M + m, _mm256_fmadd_ps(w1i, vrz, _mm256_loadu_ps(ef_i + 2 * M + m)));
+        _mm256_storeu_ps(ef_j + 0 * M + m, _mm256_fnmadd_ps(w1j, vrx, _mm256_loadu_ps(ef_j + 0 * M + m)));
+        _mm256_storeu_ps(ef_j + 1 * M + m, _mm256_fnmadd_ps(w1j, vry, _mm256_loadu_ps(ef_j + 1 * M + m)));
+        _mm256_storeu_ps(ef_j + 2 * M + m, _mm256_fnmadd_ps(w1j, vrz, _mm256_loadu_ps(ef_j + 2 * M + m)));
+
+        const __m256 w2i = _mm256_mul_ps(vqj, c2);
+        const __m256 w2j = _mm256_mul_ps(vqi, c2);
+        _mm256_storeu_ps(efg_i + 0 * M + m, _mm256_fmadd_ps(w2i, vd0, _mm256_loadu_ps(efg_i + 0 * M + m)));
+        _mm256_storeu_ps(efg_i + 1 * M + m, _mm256_fmadd_ps(w2i, vd1, _mm256_loadu_ps(efg_i + 1 * M + m)));
+        _mm256_storeu_ps(efg_i + 2 * M + m, _mm256_fmadd_ps(w2i, vd2, _mm256_loadu_ps(efg_i + 2 * M + m)));
+        _mm256_storeu_ps(efg_i + 3 * M + m, _mm256_fmadd_ps(w2i, vd3, _mm256_loadu_ps(efg_i + 3 * M + m)));
+        _mm256_storeu_ps(efg_i + 4 * M + m, _mm256_fmadd_ps(w2i, vd4, _mm256_loadu_ps(efg_i + 4 * M + m)));
+        _mm256_storeu_ps(efg_i + 5 * M + m, _mm256_fmadd_ps(w2i, vd5, _mm256_loadu_ps(efg_i + 5 * M + m)));
+        _mm256_storeu_ps(efg_j + 0 * M + m, _mm256_fmadd_ps(w2j, vd0, _mm256_loadu_ps(efg_j + 0 * M + m)));
+        _mm256_storeu_ps(efg_j + 1 * M + m, _mm256_fmadd_ps(w2j, vd1, _mm256_loadu_ps(efg_j + 1 * M + m)));
+        _mm256_storeu_ps(efg_j + 2 * M + m, _mm256_fmadd_ps(w2j, vd2, _mm256_loadu_ps(efg_j + 2 * M + m)));
+        _mm256_storeu_ps(efg_j + 3 * M + m, _mm256_fmadd_ps(w2j, vd3, _mm256_loadu_ps(efg_j + 3 * M + m)));
+        _mm256_storeu_ps(efg_j + 4 * M + m, _mm256_fmadd_ps(w2j, vd4, _mm256_loadu_ps(efg_j + 4 * M + m)));
+        _mm256_storeu_ps(efg_j + 5 * M + m, _mm256_fmadd_ps(w2j, vd5, _mm256_loadu_ps(efg_j + 5 * M + m)));
+      }
+      for (; m < M; ++m) {
+        const float rho = std::sqrt(r2 + lr.sigma2[m]);
+        const float inv_rho = 1.0f / rho;
+        const float inv_rho2 = inv_rho * inv_rho;
+        float c0, c1, c2;
+        if (m < n_un) {
+          c0 = inv_rho;
+          c1 = c0 * inv_rho2;
+          c2 = 3.0f * c1 * inv_rho2;
+        } else {
+          const float kr = lr.kappa[m] * rho;
+          c0 = std::exp(-kr) * inv_rho;
+          c1 = (1.0f + kr) * c0 * inv_rho2;
+          c2 = (3.0f + 3.0f * kr + kr * kr) * c0 * inv_rho2 * inv_rho2;
+        }
+        const float qim = qi[m], qjm = qj[m];
+        phi_i[m] += qjm * c0;
+        phi_j[m] += qim * c0;
+        const float w1i = qjm * c1, w1j = qim * c1;
+        ef_i[0 * M + m] += w1i * rx;
+        ef_i[1 * M + m] += w1i * ry;
+        ef_i[2 * M + m] += w1i * rz;
+        ef_j[0 * M + m] -= w1j * rx;
+        ef_j[1 * M + m] -= w1j * ry;
+        ef_j[2 * M + m] -= w1j * rz;
+        const float w2i = qjm * c2, w2j = qim * c2;
+        efg_i[0 * M + m] += w2i * d0;
+        efg_i[1 * M + m] += w2i * d1;
+        efg_i[2 * M + m] += w2i * d2;
+        efg_i[3 * M + m] += w2i * d3;
+        efg_i[4 * M + m] += w2i * d4;
+        efg_i[5 * M + m] += w2i * d5;
+        efg_j[0 * M + m] += w2j * d0;
+        efg_j[1 * M + m] += w2j * d1;
+        efg_j[2 * M + m] += w2j * d2;
+        efg_j[3 * M + m] += w2j * d3;
+        efg_j[4 * M + m] += w2j * d4;
+        efg_j[5 * M + m] += w2j * d5;
+      }
+    }
+  }
+}
+#endif
+
+template <typename T>
 bool build_packed_model(
     PackedModel<T>& model, int32_t hidden_dim, int32_t radial_centers,
     int32_t num_layers, double cutoff, double radial_width,
@@ -1677,12 +2074,70 @@ bool build_packed_model(
     }
   }
 
+  const int32_t atom_out_dim = model.is_v2 ? 4 : 2;
   return transpose_pack_checked<T>(atom_w0, H, H, model.atom_w0_T) &&
          copy_pack_checked<T>(atom_b0, static_cast<size_t>(H), model.atom_b0) &&
-         transpose_pack_checked<T>(atom_w2, 2, H, model.atom_w2_T) &&
-         copy_pack_checked<T>(atom_b2, 2, model.atom_b2) &&
+         transpose_pack_checked<T>(atom_w2, atom_out_dim, H, model.atom_w2_T) &&
+         copy_pack_checked<T>(atom_b2, static_cast<size_t>(atom_out_dim),
+                              model.atom_b2) &&
          copy_pack_checked<T>(dipole_w, static_cast<size_t>(H), model.dipole_w) &&
          copy_pack_checked<T>(quad_w, static_cast<size_t>(H), model.quad_w);
+}
+
+template <typename T>
+bool build_packed_lr_blocks(
+    PackedModel<T>& model, int32_t hidden_dim, int32_t lr_channels,
+    int32_t num_lr_layers, const double* const* lr_charge_w,
+    const double* const* lr_charge_b, const double* const* lr_sigma,
+    const double* const* lr_kappa, const double* const* lr_s_w0,
+    const double* const* lr_s_b0, const double* const* lr_s_w2,
+    const double* const* lr_s_b2, const double* const* lr_v_proj,
+    const double* const* lr_v_gate_w, const double* const* lr_v_gate_b,
+    const double* const* lr_t_proj, const double* const* lr_t_gate_w,
+    const double* const* lr_t_gate_b) {
+  const int32_t H = hidden_dim;
+  const int32_t M = lr_channels;
+  const int32_t HM = H + M;
+  model.lr_channels = M;
+  model.lr_layers.resize(static_cast<size_t>(num_lr_layers));
+  for (int32_t l = 0; l < num_lr_layers; ++l) {
+    if (!lr_charge_w[l] || !lr_charge_b[l] || !lr_sigma[l] || !lr_kappa[l] ||
+        !lr_s_w0[l] || !lr_s_b0[l] || !lr_s_w2[l] || !lr_s_b2[l] ||
+        !lr_v_proj[l] || !lr_v_gate_w[l] || !lr_v_gate_b[l] || !lr_t_proj[l] ||
+        !lr_t_gate_w[l] || !lr_t_gate_b[l]) {
+      return false;
+    }
+    PackedLRBlock<T>& b = model.lr_layers[l];
+    b.lr_channels = M;
+    b.n_unscreened = M / 2;
+    b.sigma2.resize(static_cast<size_t>(M));
+    b.kappa.resize(static_cast<size_t>(M));
+    for (int32_t m = 0; m < M; ++m) {
+      const double s_val = lr_sigma[l][m];
+      const double k_val = lr_kappa[l][m];
+      if (!std::isfinite(s_val) || s_val <= 0.0 || !std::isfinite(k_val) ||
+          k_val < 0.0) {
+        return false;
+      }
+      b.sigma2[m] = static_cast<T>(s_val * s_val);
+      b.kappa[m] = static_cast<T>(k_val);
+    }
+    if (!transpose_pack_checked<T>(lr_charge_w[l], M, H, b.charge_w_T) ||
+        !copy_pack_checked<T>(lr_charge_b[l], static_cast<size_t>(M), b.charge_b) ||
+        !transpose_pack_checked<T>(lr_s_w0[l], H, HM, b.s_w0_T) ||
+        !copy_pack_checked<T>(lr_s_b0[l], static_cast<size_t>(H), b.s_b0) ||
+        !transpose_pack_checked<T>(lr_s_w2[l], H, H, b.s_w2_T) ||
+        !copy_pack_checked<T>(lr_s_b2[l], static_cast<size_t>(H), b.s_b2) ||
+        !transpose_pack_checked<T>(lr_v_proj[l], H, M, b.v_proj_T) ||
+        !transpose_pack_checked<T>(lr_v_gate_w[l], H, H, b.v_gate_w_T) ||
+        !copy_pack_checked<T>(lr_v_gate_b[l], static_cast<size_t>(H), b.v_gate_b) ||
+        !transpose_pack_checked<T>(lr_t_proj[l], H, M, b.t_proj_T) ||
+        !transpose_pack_checked<T>(lr_t_gate_w[l], H, H, b.t_gate_w_T) ||
+        !copy_pack_checked<T>(lr_t_gate_b[l], static_cast<size_t>(H), b.t_gate_b)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -1781,6 +2236,104 @@ int32_t deepxtb_local_eq_v1_predict(DeepXTBLocalEqPlan* plan, int32_t natom,
   } catch (...) {
     return kStatusInvalidArg;
   }
+}
+
+int32_t deepxtb_local_eq_v2_create(
+    int32_t hidden_dim, int32_t radial_centers, int32_t num_layers,
+    int32_t lr_channels, int32_t num_lr_layers, double cutoff,
+    double radial_width, const double* centers, const double* embedding_weight,
+    const double* const* layer_edge_w0, const double* const* layer_edge_b0,
+    const double* const* layer_edge_w2, const double* const* layer_edge_b2,
+    const double* const* layer_mix_u, const double* const* layer_mix_w,
+    const double* const* layer_mix_a, const double* const* layer_mix_b,
+    const double* const* layer_upd_w0, const double* const* layer_upd_b0,
+    const double* const* layer_upd_w2, const double* const* layer_upd_b2,
+    const double* const* lr_charge_w, const double* const* lr_charge_b,
+    const double* const* lr_sigma, const double* const* lr_kappa,
+    const double* const* lr_s_w0, const double* const* lr_s_b0,
+    const double* const* lr_s_w2, const double* const* lr_s_b2,
+    const double* const* lr_v_proj, const double* const* lr_v_gate_w,
+    const double* const* lr_v_gate_b, const double* const* lr_t_proj,
+    const double* const* lr_t_gate_w, const double* const* lr_t_gate_b,
+    const double* atom_w0, const double* atom_b0, const double* atom_w2,
+    const double* atom_b2, const double* dipole_w, const double* quad_w,
+    int32_t use_fp32, DeepXTBLocalEqPlan** out_plan) {
+  if (!out_plan) return kStatusInvalidArg;
+  *out_plan = nullptr;
+  if (hidden_dim < 1 || radial_centers < 1 || num_layers < 1 ||
+      lr_channels < 1 || num_lr_layers < 1 || num_lr_layers > num_layers ||
+      !std::isfinite(cutoff) || cutoff <= 0.5 || !std::isfinite(radial_width) ||
+      radial_width <= 0.0 || !centers || !embedding_weight || !layer_edge_w0 ||
+      !layer_edge_b0 || !layer_edge_w2 || !layer_edge_b2 || !layer_mix_u ||
+      !layer_mix_w || !layer_mix_a || !layer_mix_b || !layer_upd_w0 ||
+      !layer_upd_b0 || !layer_upd_w2 || !layer_upd_b2 || !lr_charge_w ||
+      !lr_charge_b || !lr_sigma || !lr_kappa || !lr_s_w0 || !lr_s_b0 ||
+      !lr_s_w2 || !lr_s_b2 || !lr_v_proj || !lr_v_gate_w || !lr_v_gate_b ||
+      !lr_t_proj || !lr_t_gate_w || !lr_t_gate_b || !atom_w0 || !atom_b0 ||
+      !atom_w2 || !atom_b2 || !dipole_w || !quad_w ||
+      (use_fp32 != 0 && use_fp32 != 1)) {
+    return kStatusInvalidArg;
+  }
+
+  DeepXTBLocalEqPlan* plan = new (std::nothrow) DeepXTBLocalEqPlan();
+  if (!plan) return kStatusAllocError;
+  plan->use_fp32 = (use_fp32 != 0);
+
+  try {
+    bool ok = false;
+    if (plan->use_fp32) {
+      plan->model_f32.is_v2 = true;
+      ok = build_packed_model(
+               plan->model_f32, hidden_dim, radial_centers, num_layers, cutoff,
+               radial_width, centers, embedding_weight, layer_edge_w0,
+               layer_edge_b0, layer_edge_w2, layer_edge_b2, layer_mix_u,
+               layer_mix_w, layer_mix_a, layer_mix_b, layer_upd_w0,
+               layer_upd_b0, layer_upd_w2, layer_upd_b2, atom_w0, atom_b0,
+               atom_w2, atom_b2, dipole_w, quad_w) &&
+           build_packed_lr_blocks(
+               plan->model_f32, hidden_dim, lr_channels, num_lr_layers,
+               lr_charge_w, lr_charge_b, lr_sigma, lr_kappa, lr_s_w0, lr_s_b0,
+               lr_s_w2, lr_s_b2, lr_v_proj, lr_v_gate_w, lr_v_gate_b, lr_t_proj,
+               lr_t_gate_w, lr_t_gate_b);
+    } else {
+      plan->model_f64.is_v2 = true;
+      ok = build_packed_model(
+               plan->model_f64, hidden_dim, radial_centers, num_layers, cutoff,
+               radial_width, centers, embedding_weight, layer_edge_w0,
+               layer_edge_b0, layer_edge_w2, layer_edge_b2, layer_mix_u,
+               layer_mix_w, layer_mix_a, layer_mix_b, layer_upd_w0,
+               layer_upd_b0, layer_upd_w2, layer_upd_b2, atom_w0, atom_b0,
+               atom_w2, atom_b2, dipole_w, quad_w) &&
+           build_packed_lr_blocks(
+               plan->model_f64, hidden_dim, lr_channels, num_lr_layers,
+               lr_charge_w, lr_charge_b, lr_sigma, lr_kappa, lr_s_w0, lr_s_b0,
+               lr_s_w2, lr_s_b2, lr_v_proj, lr_v_gate_w, lr_v_gate_b, lr_t_proj,
+               lr_t_gate_w, lr_t_gate_b);
+    }
+    if (!ok) {
+      delete plan;
+      return kStatusInvalidArg;
+    }
+  } catch (const std::bad_alloc&) {
+    delete plan;
+    return kStatusAllocError;
+  } catch (...) {
+    delete plan;
+    return kStatusInvalidArg;
+  }
+
+  *out_plan = plan;
+  return kStatusOk;
+}
+
+void deepxtb_local_eq_v2_destroy(DeepXTBLocalEqPlan* plan) { delete plan; }
+
+int32_t deepxtb_local_eq_v2_predict(DeepXTBLocalEqPlan* plan, int32_t natom,
+                                    const int32_t* atomic_numbers,
+                                    const double* positions_bohr,
+                                    double* out_values, int32_t out_len) {
+  return deepxtb_local_eq_v1_predict(plan, natom, atomic_numbers,
+                                     positions_bohr, out_values, out_len);
 }
 
 }  // extern "C"

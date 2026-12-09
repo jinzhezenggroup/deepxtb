@@ -135,10 +135,11 @@ proper and improper `O(3)` equivariance, atom-permutation equivariance,
 cutoff isolation and bundle reload. Accuracy and SCC speedup require real
 held-out GPU training and paired native evaluation on n4.
 
-### CPU inference backends (`local-equivariant-v1`)
+### CPU inference backends (`local-equivariant-v1` / `local-equivariant-v2`)
 
-An eval-mode CPU FP64 `LocalEquivariantInitialStateModel` exposes three
-distinguishable CPU inference surfaces:
+An eval-mode CPU FP64 `LocalEquivariantInitialStateModel` or
+`LocalEquivariantV2InitialStateModel` exposes three distinguishable CPU
+inference surfaces:
 
 - `predict(structure)`: reference PyTorch FP64 path;
 - `predict_cpu_numpy(structure, precision="fp64"|"fp32")`: sparse-edge
@@ -146,8 +147,8 @@ distinguishable CPU inference surfaces:
 - `compile_cpu_native(precision="fp64"|"fp32")` /
   `predict_cpu_native(structure, precision="fp64"|"fp32")`: fused C++17 CPU
   kernel (`deepxtb/csrc/local_equivariant_infer.cpp`, with AVX2+FMA `6x16`
-  packed micro-kernels and register-pinned edge-tile accumulation when built
-  with `-march=native`).
+  packed micro-kernels, register-pinned edge-tile accumulation, and AVX2
+  all-pairs screened electrostatics for `v2` when built with `-march=native`).
 
 The C++17 kernel can be pre-built with `build_initial_state_kernel(...)`,
 selected explicitly via `DEEPXTB_INITIAL_STATE_KERNEL_LIBRARY`, or built on
@@ -156,3 +157,18 @@ demand into a content-addressed cache when `auto_build=True`. When
 without falling back to NumPy. Both `fp64` and `fp32` inner-kernel modes return
 strict `float64` `GFN2SCCState` objects with exact `float64` zero-sum shell
 charge projection.
+
+## Experimental `local-equivariant-v2` (long-range screened electrostatics)
+
+`local-equivariant-v2` (`LocalEquivariantV2InitialStateModel`) extends
+`local-equivariant-v1` with:
+
+- interleaved all-pairs `O(3)`-equivariant screened electrostatic physics layers
+  predicting zero-sum latent monopole charges (`--lr-channels`, default `8`,
+  split between unscreened Klopman-Ohno `1/r` and learnable Yukawa-screened
+  channels) to compute smooth electrostatic potentials `Phi` (`L=0`), electric
+  fields `E` (`L=1`), and strictly traceless electric-field gradients `grad(E)`
+  (`L=2`), injected with scalar polarizability gates;
+- learned positive capacitance-weighted shell-charge neutrality projection;
+- batched padded GPU training (`forward_batch`) and opt-in
+  `--block-loss-weights`, `--warmup-epochs`, and `--weight-decay`.
