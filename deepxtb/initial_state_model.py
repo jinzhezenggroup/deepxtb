@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .backend import StructureInput
 from .initial_state import GFN2SCCState
@@ -323,29 +324,44 @@ class _EquivariantInteractionBlock(nn.Module):
         radial: torch.Tensor,
         envelope: torch.Tensor,
         direction: torch.Tensor,
-        traceless_dyad: torch.Tensor,
+        traceless_dyad_flat: torch.Tensor,
         identity: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         natom = s.shape[0]
         h = self.hidden_dim
-        edge_in = torch.cat((
-            s[:, None, :].expand(-1, natom, -1),
-            s[None, :, :].expand(natom, -1, -1),
-            radial,
-        ), dim=-1)
-        edge_out = self.edge_mlp(edge_in) * (envelope[..., None] / 4.0)
+        w0 = self.edge_mlp[0].weight
+        b0 = self.edge_mlp[0].bias
+        w_src, w_dst, w_rad = w0.split((h, h, radial.shape[-1]), dim=1)
+        p_src = F.linear(s, w_src, b0)
+        p_dst = F.linear(s, w_dst)
+        p_rad = F.linear(radial, w_rad)
+        hidden = F.silu(p_src[:, None, :] + p_dst[None, :, :] + p_rad)
+        edge_out = self.edge_mlp[2](hidden) * (envelope[..., None] * 0.25)
         if self.propagate_tensors:
             m_s, g_v_dir, g_v_prop, g_t_dir, g_t_prop = edge_out.split(h, dim=-1)
-            dv_msg = torch.einsum("ijh,ijc->ich", g_v_dir, direction) + torch.einsum(
-                "ijh,jch->ich", g_v_prop, v
+            dv_dir = torch.matmul(direction.transpose(1, 2), g_v_dir)
+            dv_prop = torch.matmul(
+                g_v_prop.permute(2, 0, 1), v.permute(2, 0, 1)
+            ).permute(1, 2, 0)
+            dv_msg = dv_dir + dv_prop
+            dt_dir = torch.matmul(
+                traceless_dyad_flat.transpose(1, 2), g_t_dir
+            ).reshape(natom, 3, 3, h)
+            dt_prop = (
+                torch.matmul(
+                    g_t_prop.permute(2, 0, 1),
+                    t.reshape(natom, 9, h).permute(2, 0, 1),
+                )
+                .permute(1, 2, 0)
+                .reshape(natom, 3, 3, h)
             )
-            dt_msg = torch.einsum(
-                "ijh,ijcd->icdh", g_t_dir, traceless_dyad
-            ) + torch.einsum("ijh,jcdh->icdh", g_t_prop, t)
+            dt_msg = dt_dir + dt_prop
         else:
             m_s, g_v_dir, g_t_dir = edge_out.split(h, dim=-1)
-            dv_msg = torch.einsum("ijh,ijc->ich", g_v_dir, direction)
-            dt_msg = torch.einsum("ijh,ijcd->icdh", g_t_dir, traceless_dyad)
+            dv_msg = torch.matmul(direction.transpose(1, 2), g_v_dir)
+            dt_msg = torch.matmul(
+                traceless_dyad_flat.transpose(1, 2), g_t_dir
+            ).reshape(natom, 3, 3, h)
 
         s = s + m_s.sum(dim=1)
         v = v + dv_msg
@@ -374,8 +390,8 @@ class _EquivariantInteractionBlock(nn.Module):
         ds, a_vv, a_vt, a_tt, a_tv = gates.split(h, dim=-1)
 
         a_norm_scale = torch.sqrt(a_sq + 1.0)
-        t_contract_v = torch.einsum(
-            "icdh,idh->ich", a_mat / a_norm_scale[:, None, None, :], w
+        t_contract_v = (
+            (a_mat * w[:, None, :, :]).sum(dim=2) / a_norm_scale[:, None, :]
         )
         uw = 0.5 * (
             u[:, :, None, :] * w[:, None, :, :]
@@ -489,10 +505,13 @@ class LocalEquivariantInitialStateModel(nn.Module):
         )
         direction = (displacement / distance[..., None]) * mask[..., None]
         identity = torch.eye(3, dtype=dtype, device=device)
-        traceless_dyad = (
-            direction[..., :, None] * direction[..., None, :]
-            - identity[None, None, :, :] / 3.0
-        ) * mask[..., None, None]
+        traceless_dyad_flat = (
+            (
+                direction[..., :, None] * direction[..., None, :]
+                - identity[None, None, :, :] / 3.0
+            )
+            * mask[..., None, None]
+        ).reshape(natom, natom, 9)
         radial_arg = (distance[..., None] - self.centers) / self.radial_width
         radial = torch.exp(-radial_arg.square()) * envelope[..., None]
 
@@ -501,7 +520,7 @@ class LocalEquivariantInitialStateModel(nn.Module):
         t = torch.zeros((natom, 3, 3, self.hidden_dim), dtype=dtype, device=device)
         for layer in self.layers:
             s, v, t = layer(
-                s, v, t, radial, envelope, direction, traceless_dyad, identity
+                s, v, t, radial, envelope, direction, traceless_dyad_flat, identity
             )
 
         atoms = self.atom_head(s)
@@ -524,6 +543,204 @@ class LocalEquivariantInitialStateModel(nn.Module):
         """Create a geometry-bound native state from a single new structure."""
 
         return self(structure).to_native(structure)
+
+    def predict_cpu_numpy(
+        self,
+        structure: StructureInput,
+        *,
+        precision: str = "fp64",
+    ) -> GFN2SCCState:
+        """Evaluate the frozen CPU FP64 model with sparse-edge NumPy kernels.
+
+        Reads current CPU weights on every call so weight updates cannot leave
+        a stale cache behind. Only pairs within ``self.cutoff`` are evaluated
+        and symmetric rank-2 tensors use packed 6-component storage. Setting
+        ``precision="fp32"`` runs inner kernels in float32 and returns a strict
+        float64 ``GFN2SCCState`` with exact float64 charge projection.
+        """
+
+        parameter = next(self.parameters())
+        if (
+            self.training
+            or parameter.device.type != "cpu"
+            or parameter.dtype != torch.float64
+        ):
+            raise ValueError("NumPy prediction requires an eval-mode CPU FP64 model")
+        if precision not in {"fp64", "fp32"}:
+            raise ValueError("precision must be 'fp64' or 'fp32'")
+        dtype = np.float32 if precision == "fp32" else np.float64
+        numbers = self._validate_structure(structure)
+        natom = len(numbers)
+        h = self.hidden_dim
+        xyz = np.asarray(structure.positions, dtype=dtype)
+        disp_all = xyz[None, :, :] - xyz[:, None, :]
+        dist2_all = np.sum(disp_all * disp_all, axis=-1)
+        cutoff = dtype(self.cutoff)
+        within = dist2_all < (cutoff * cutoff)
+        np.fill_diagonal(within, False)
+        src, dst = np.nonzero(within)
+        edge_count = int(src.size)
+        counts = np.bincount(src, minlength=natom)
+        active_atoms = np.flatnonzero(counts)
+        if active_atoms.size:
+            starts = np.cumsum(counts[active_atoms]) - counts[active_atoms]
+        else:
+            starts = np.empty(0, dtype=np.int64)
+
+        id6 = np.array([1.0 / 3.0, 0.0, 1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0], dtype=dtype)
+        w6 = np.array([1.0, 2.0, 1.0, 2.0, 2.0, 1.0], dtype=dtype)[None, :, None]
+        if edge_count:
+            eps_d2 = dtype(1e-12 if precision == "fp32" else 1e-24)
+            d_e = np.sqrt(dist2_all[src, dst] + eps_d2)
+            env_e = dtype(0.5) * (
+                dtype(1.0) + np.cos(dtype(math.pi / self.cutoff) * d_e)
+            )
+            env_quarter = env_e * dtype(0.25)
+            dir_e = disp_all[src, dst] / d_e[:, None]
+            dx, dy, dz = dir_e[:, 0], dir_e[:, 1], dir_e[:, 2]
+            dyad6_e = (
+                np.stack(
+                    (dx * dx, dx * dy, dy * dy, dx * dz, dy * dz, dz * dz),
+                    axis=-1,
+                )
+                - id6
+            )
+            centers = self.centers.detach().numpy().astype(dtype, copy=False)
+            radial_arg = (d_e[:, None] - centers) * dtype(1.0 / self.radial_width)
+            radial_e = np.exp(-(radial_arg * radial_arg)) * env_e[:, None]
+        else:
+            env_quarter = np.empty(0, dtype=dtype)
+            dir_e = np.empty((0, 3), dtype=dtype)
+            dyad6_e = np.empty((0, 6), dtype=dtype)
+            radial_e = np.empty((0, self.radial_centers), dtype=dtype)
+
+        def silu(values: np.ndarray) -> np.ndarray:
+            with np.errstate(over="ignore"):
+                return values / (dtype(1.0) + np.exp(-values))
+
+        def as_arr(tensor: torch.Tensor) -> np.ndarray:
+            return tensor.detach().numpy().astype(dtype, copy=False)
+
+        s = as_arr(self.embedding.weight)[numbers].copy()
+        v = np.zeros((natom, 3, h), dtype=dtype)
+        t6 = np.zeros((natom, 6, h), dtype=dtype)
+
+        for layer in self.layers:
+            if edge_count:
+                w0 = as_arr(layer.edge_mlp[0].weight)
+                b0 = as_arr(layer.edge_mlp[0].bias)
+                w2 = as_arr(layer.edge_mlp[2].weight)
+                b2 = as_arr(layer.edge_mlp[2].bias)
+                p_src = s @ w0[:, :h].T + b0
+                p_dst = s @ w0[:, h : 2 * h].T
+                p_rad = radial_e @ w0[:, 2 * h :].T
+                edge_hidden = silu(p_src[src] + p_dst[dst] + p_rad)
+                edge_out = (edge_hidden @ w2.T + b2) * env_quarter[:, None]
+                s[active_atoms] += np.add.reduceat(edge_out[:, :h], starts, axis=0)
+                g_v_dir = edge_out[:, h : 2 * h]
+                if layer.propagate_tensors:
+                    g_v_prop = edge_out[:, 2 * h : 3 * h]
+                    g_t_dir = edge_out[:, 3 * h : 4 * h]
+                    g_t_prop = edge_out[:, 4 * h : 5 * h]
+                    dv_e = (
+                        g_v_dir[:, None, :] * dir_e[:, :, None]
+                        + g_v_prop[:, None, :] * v[dst]
+                    )
+                    dt_e = (
+                        g_t_dir[:, None, :] * dyad6_e[:, :, None]
+                        + g_t_prop[:, None, :] * t6[dst]
+                    )
+                else:
+                    g_t_dir = edge_out[:, 2 * h : 3 * h]
+                    dv_e = g_v_dir[:, None, :] * dir_e[:, :, None]
+                    dt_e = g_t_dir[:, None, :] * dyad6_e[:, :, None]
+                v[active_atoms] += np.add.reduceat(dv_e, starts, axis=0)
+                t6[active_atoms] += np.add.reduceat(dt_e, starts, axis=0)
+
+            w_uw = np.vstack((
+                as_arr(layer.mix_u.weight), as_arr(layer.mix_w.weight)
+            ))
+            uw_mixed = (v.reshape(natom * 3, h) @ w_uw.T).reshape(natom, 3, 2 * h)
+            u, w = uw_mixed[:, :, :h], uw_mixed[:, :, h:]
+
+            w_ab = np.vstack((
+                as_arr(layer.mix_A.weight), as_arr(layer.mix_B.weight)
+            ))
+            ab_mixed = (t6.reshape(natom * 6, h) @ w_ab.T).reshape(natom, 6, 2 * h)
+            a6, b6 = ab_mixed[:, :, :h], ab_mixed[:, :, h:]
+
+            u_sq = np.sum(u * u, axis=1)
+            w_sq = np.sum(w * w, axis=1)
+            a_sq = np.sum(a6 * a6 * w6, axis=1)
+            b_sq = np.sum(b6 * b6 * w6, axis=1)
+
+            v_norm = np.sqrt(w_sq + dtype(1e-12)) - dtype(1e-6)
+            t_norm = np.sqrt(b_sq + dtype(1e-12)) - dtype(1e-6)
+            uv_scale = np.sqrt(u_sq + w_sq + dtype(1.0))
+            ab_scale = np.sqrt(a_sq + b_sq + dtype(1.0))
+            uv_dot = np.sum(u * w, axis=1) / uv_scale
+            ab_dot = np.sum(a6 * b6 * w6, axis=1) / ab_scale
+
+            u_w0 = as_arr(layer.update_mlp[0].weight)
+            u_b0 = as_arr(layer.update_mlp[0].bias)
+            u_w2 = as_arr(layer.update_mlp[2].weight)
+            u_b2 = as_arr(layer.update_mlp[2].bias)
+            gate_in = np.concatenate((s, v_norm, t_norm, uv_dot, ab_dot), axis=-1)
+            gates = silu(gate_in @ u_w0.T + u_b0) @ u_w2.T + u_b2
+            ds = gates[:, :h]
+            a_vv = gates[:, h : 2 * h]
+            a_vt = gates[:, 2 * h : 3 * h]
+            a_tt = gates[:, 3 * h : 4 * h]
+            a_tv = gates[:, 4 * h : 5 * h]
+
+            a_norm_scale = np.sqrt(a_sq + dtype(1.0))
+            wx, wy, wz = w[:, 0, :], w[:, 1, :], w[:, 2, :]
+            cx = a6[:, 0, :] * wx + a6[:, 1, :] * wy + a6[:, 3, :] * wz
+            cy = a6[:, 1, :] * wx + a6[:, 2, :] * wy + a6[:, 4, :] * wz
+            cz = a6[:, 3, :] * wx + a6[:, 4, :] * wy + a6[:, 5, :] * wz
+            t_contract_v = (
+                np.stack((cx, cy, cz), axis=1) / a_norm_scale[:, None, :]
+            )
+            ux, uy, uz = u[:, 0, :], u[:, 1, :], u[:, 2, :]
+            oxx, oyy, ozz = ux * wx, uy * wy, uz * wz
+            tr3 = (oxx + oyy + ozz) * dtype(1.0 / 3.0)
+            v_outer_v = (
+                np.stack((
+                    oxx - tr3,
+                    dtype(0.5) * (ux * wy + uy * wx),
+                    oyy - tr3,
+                    dtype(0.5) * (ux * wz + uz * wx),
+                    dtype(0.5) * (uy * wz + uz * wy),
+                    ozz - tr3,
+                ), axis=1)
+                / uv_scale[:, None, :]
+            )
+
+            s = s + ds
+            v = v + a_vv[:, None, :] * u + a_vt[:, None, :] * t_contract_v
+            t6 = t6 + a_tt[:, None, :] * a6 + a_tv[:, None, :] * v_outer_v
+
+        ah_w0 = as_arr(self.atom_head[0].weight)
+        ah_b0 = as_arr(self.atom_head[0].bias)
+        ah_w2 = as_arr(self.atom_head[2].weight)
+        ah_b2 = as_arr(self.atom_head[2].bias)
+        atoms = (silu(s @ ah_w0.T + ah_b0) @ ah_w2.T + ah_b2).astype(np.float64)
+        charges = np.concatenate(tuple(
+            atoms[i, :_SHELLS[number]] for i, number in enumerate(numbers)
+        ))
+        charges = charges - np.mean(charges)
+        w_dip = as_arr(self.dipole_head.weight)
+        w_quad = as_arr(self.quadrupole_head.weight)
+        dipoles = (v.reshape(natom * 3, h) @ w_dip.T).reshape(natom, 3)
+        six = (t6.reshape(natom * 6, h) @ w_quad.T).reshape(natom, 6)
+        values = np.concatenate((
+            charges,
+            dipoles.astype(np.float64, copy=False).ravel(),
+            six.astype(np.float64, copy=False).ravel(),
+        ))
+        if not np.isfinite(values).all():
+            raise ValueError("initial-state prediction is non-finite")
+        return GFN2SCCState(structure, values)
 
 
 InitialStateModel = GeometricInitialStateModel | LocalEquivariantInitialStateModel
