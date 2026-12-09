@@ -49,6 +49,15 @@ from .initial_state_model import (
     load_supervised_states,
     make_initial_state_model,
 )
+from .initial_state_native import (
+    DEEPXTB_INITIAL_STATE_KERNEL_ENV,
+    INITIAL_STATE_KERNEL_ABI_VERSION,
+    CompiledLocalEquivariantPredictor,
+    build_initial_state_kernel,
+    kernel_source_path,
+    kernel_source_sha256,
+    load_initial_state_kernel,
+)
 from .model import CorrectionResult, DeepXTBDPA4Model
 from .native_bridge import (
     DifferentiableSCCBatchResult,
@@ -100,7 +109,9 @@ __all__ = [
     "BOHR_PER_ANGSTROM",
     "AtomicEnergyOffsetFit",
     "ChargeSpinCondition",
+    "CompiledLocalEquivariantPredictor",
     "CorrectionResult",
+    "DEEPXTB_INITIAL_STATE_KERNEL_ENV",
     "DifferentiableSCCBatchResult",
     "DifferentiableSCCResult",
     "DeepXTBCalculator",
@@ -109,6 +120,7 @@ __all__ = [
     "FeatureSet",
     "FrozenBaselineSnapshot",
     "HARTREE_PER_EV",
+    "INITIAL_STATE_KERNEL_ABI_VERSION",
     "ImplicitAdjointResult",
     "InitialStateBundle",
     "GFN2SCCIOResult",
@@ -136,6 +148,7 @@ __all__ = [
     "TrainingFrame",
     "XTBloomBackend",
     "build_and_write_dataset",
+    "build_initial_state_kernel",
     "build_training_frame",
     "build_training_frames",
     "collate_training_frames",
@@ -153,6 +166,9 @@ __all__ = [
     "make_initial_state_model",
     "native_library_environment",
     "inspect_native_library",
+    "kernel_source_path",
+    "kernel_source_sha256",
+    "load_initial_state_kernel",
     "load_native_library",
     "implicit_adjoint_gradients",
     "predict_energy_force",
