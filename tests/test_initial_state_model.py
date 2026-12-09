@@ -229,3 +229,47 @@ def test_local_equivariant_gradients_are_finite_at_symmetric_geometry() -> None:
         assert param.grad is not None, f"missing gradient for {name}"
         assert torch.isfinite(param.grad).all(), f"non-finite gradient for {name}"
         assert param.grad.dtype == torch.float64
+
+
+def test_local_equivariant_cpu_numpy_matches_torch_fp64() -> None:
+    torch.manual_seed(29)
+    model = LocalEquivariantInitialStateModel(
+        hidden_dim=8, radial_centers=6, num_layers=3, cutoff=6.0
+    ).eval()
+    # Includes bonded neighbours, a distant fragment beyond cutoff, and isolated
+    # atoms (0 neighbours within cutoff) to exercise all sparse-edge branches.
+    candidates = (
+        water(),
+        StructureInput(
+            np.array([8, 1, 1, 6, 8, 8]),
+            np.array([
+                [0.0, 0.0, 0.0],
+                [1.4, 0.0, 0.0],
+                [-0.3, 1.2, 0.0],
+                [20.0, 0.0, 0.0],
+                [22.3, 0.0, 0.0],
+                [50.0, 10.0, 0.0],
+            ]),
+        ),
+        StructureInput(
+            np.array([6, 8]),
+            np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]),
+        ),
+    )
+    for structure in candidates:
+        reference = model.predict(structure)
+        fast64 = model.predict_cpu_numpy(structure, precision="fp64")
+        fast32 = model.predict_cpu_numpy(structure, precision="fp32")
+        np.testing.assert_allclose(fast64.values, reference.values, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(fast32.values, reference.values, atol=1e-5, rtol=0)
+        assert fast64.values.dtype == np.dtype(np.float64)
+        assert fast32.values.dtype == np.dtype(np.float64)
+        assert np.sum(fast32.values[: fast32.shell_count]) == pytest.approx(
+            0.0, abs=1e-14
+        )
+        assert fast64.coordinate_sha256 == reference.coordinate_sha256
+    with pytest.raises(ValueError, match="precision"):
+        model.predict_cpu_numpy(water(), precision="fp16")
+    model.train()
+    with pytest.raises(ValueError, match="eval-mode CPU FP64"):
+        model.predict_cpu_numpy(water())
