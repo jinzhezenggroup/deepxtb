@@ -36,13 +36,13 @@ from .descriptor import NATIVE_SHELL_ACTIVE_AO_PROJECTION
 from .frozen_baseline import BASELINE_SOURCE, FrozenBaselineSnapshot
 from .geometry import radial_feature_dim, radial_geometry_features
 from .initial_state import (
-    GFN2_SCC_STATE_VERSION,
     GFN2SCCIOResult,
     GFN2SCCState,
     _shell_count,
 )
 from .model import DeepXTBDPA4Model
 from .native_abi import (
+    GFN2_SCC_STATE_SCHEMA_REDUCED_V1,
     NATIVE_ABI_VERSION,
     _Batch,
     _BatchResult,
@@ -51,7 +51,10 @@ from .native_abi import (
     _ConstBuffer,
     _ContextOptions,
     _DeviceModel,
-    _Gfn2SccIO,
+    _Gfn2SccObservation,
+    _Gfn2SccStateExport,
+    _Gfn2SccStateInfo,
+    _Gfn2SccStateView,
 )
 from .native_config import load_native_library
 from .scc_settings import SCCSettings, temperature_in_hartree
@@ -254,6 +257,35 @@ def _native_buffer(array: np.ndarray) -> _ConstBuffer:
         _MEMORY_HOST,
         0,
     )
+
+
+_GFN2_SCC_API_SYMBOLS: tuple[str, ...] = (
+    "xtbloom_gfn2_scc_state_info_init",
+    "xtbloom_gfn2_scc_state_view_init",
+    "xtbloom_gfn2_scc_state_export_init",
+    "xtbloom_gfn2_scc_observation_init",
+    "xtbloom_gfn2_scc_query_state_info",
+    "xtbloom_compute_gfn2_scc",
+)
+
+
+@dataclass
+class _Gfn2SccStateTransaction:
+    """Caller-owned host arrays for one upstream GFN2 SCC state transaction."""
+
+    initial_state: GFN2SCCState | None
+    shell_count: int
+    shell_charges: np.ndarray
+    atomic_dipoles: np.ndarray
+    atomic_quadrupoles: np.ndarray
+    first_residual_rms: np.ndarray
+    representation_hash: int | None = None
+
+
+def _empty_host_buffer() -> _Buffer:
+    """Create an empty host output buffer view."""
+
+    return _Buffer(None, 0, _MEMORY_HOST, 0)
 
 
 def _native_output(array: np.ndarray) -> _Buffer:
@@ -610,23 +642,59 @@ class NativeSCCBridge(SCCBridge):
             ctypes.POINTER(_BatchResult),
         ]
         library.xtbloom_compute.restype = ctypes.c_int32
-        self._gfn2_scc_io_init = getattr(library, "xtbloom_gfn2_scc_io_init", None)
-        self._compute_gfn2_scc_io = getattr(
-            library, "xtbloom_compute_gfn2_scc_io", None
-        )
-        if self._gfn2_scc_io_init is not None and self._compute_gfn2_scc_io is not None:
-            self._gfn2_scc_io_init.argtypes = [
-                ctypes.POINTER(_Gfn2SccIO), ctypes.c_size_t
+        missing_scc_symbols = [
+            name for name in _GFN2_SCC_API_SYMBOLS if not hasattr(library, name)
+        ]
+        if len(missing_scc_symbols) == len(_GFN2_SCC_API_SYMBOLS):
+            self._gfn2_scc_api: dict[str, Any] | None = None
+        elif missing_scc_symbols:
+            missing = ", ".join(missing_scc_symbols)
+            raise RuntimeError(
+                "incompatible xTBloom library: incomplete GFN2 SCC state ABI "
+                f"symbols; missing {missing}"
+            )
+        else:
+            scc_api = {name: getattr(library, name) for name in _GFN2_SCC_API_SYMBOLS}
+            scc_api["xtbloom_gfn2_scc_state_info_init"].argtypes = [
+                ctypes.POINTER(_Gfn2SccStateInfo),
+                ctypes.c_size_t,
             ]
-            self._gfn2_scc_io_init.restype = ctypes.c_int32
-            self._compute_gfn2_scc_io.argtypes = [
+            scc_api["xtbloom_gfn2_scc_state_info_init"].restype = ctypes.c_int32
+            scc_api["xtbloom_gfn2_scc_state_view_init"].argtypes = [
+                ctypes.POINTER(_Gfn2SccStateView),
+                ctypes.c_size_t,
+            ]
+            scc_api["xtbloom_gfn2_scc_state_view_init"].restype = ctypes.c_int32
+            scc_api["xtbloom_gfn2_scc_state_export_init"].argtypes = [
+                ctypes.POINTER(_Gfn2SccStateExport),
+                ctypes.c_size_t,
+            ]
+            scc_api["xtbloom_gfn2_scc_state_export_init"].restype = ctypes.c_int32
+            scc_api["xtbloom_gfn2_scc_observation_init"].argtypes = [
+                ctypes.POINTER(_Gfn2SccObservation),
+                ctypes.c_size_t,
+            ]
+            scc_api["xtbloom_gfn2_scc_observation_init"].restype = ctypes.c_int32
+            scc_api["xtbloom_gfn2_scc_query_state_info"].argtypes = [
+                ctypes.POINTER(_Batch),
+                ctypes.POINTER(_ComputeOptions),
+                ctypes.POINTER(_Gfn2SccStateInfo),
+                _Buffer,
+                _Buffer,
+                _Buffer,
+            ]
+            scc_api["xtbloom_gfn2_scc_query_state_info"].restype = ctypes.c_int32
+            scc_api["xtbloom_compute_gfn2_scc"].argtypes = [
                 ctypes.c_void_p,
                 ctypes.POINTER(_Batch),
                 ctypes.POINTER(_ComputeOptions),
+                ctypes.POINTER(_Gfn2SccStateView),
                 ctypes.POINTER(_BatchResult),
-                ctypes.POINTER(_Gfn2SccIO),
+                ctypes.POINTER(_Gfn2SccStateExport),
+                ctypes.POINTER(_Gfn2SccObservation),
             ]
-            self._compute_gfn2_scc_io.restype = ctypes.c_int32
+            scc_api["xtbloom_compute_gfn2_scc"].restype = ctypes.c_int32
+            self._gfn2_scc_api = scc_api
         library.xtbloom_context_set_external_energy_callback.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1422,7 +1490,7 @@ class NativeSCCBridge(SCCBridge):
         callback_enabled: bool,
         request_forces: bool,
         diagnostic_only: bool = False,
-        state_io: _Gfn2SccIO | None = None,
+        scc_state_io: _Gfn2SccStateTransaction | None = None,
     ) -> BackendResult:
         """Run one native call and validate its result before exposing it."""
 
@@ -1499,17 +1567,136 @@ class NativeSCCBridge(SCCBridge):
             result.forces = _native_output(forces)
 
         callback_error = None
-        if state_io is not None:
+        state_export: _Gfn2SccStateExport | None = None
+        expected_representation_hash: int | None = None
+        if scc_state_io is not None:
+            api = self._gfn2_scc_api
+            if api is None:
+                raise RuntimeError("selected xTBloom library lacks GFN2 SCC state I/O")
             options.scc_start_mode = _SCC_START_FRESH
+            info = _Gfn2SccStateInfo()
+            self._check_status(
+                api["xtbloom_gfn2_scc_state_info_init"](
+                    ctypes.byref(info), ctypes.sizeof(info)
+                ),
+                "initializing xTBloom GFN2 SCC state info",
+            )
+            empty = _empty_host_buffer()
+            self._check_status(
+                api["xtbloom_gfn2_scc_query_state_info"](
+                    ctypes.byref(batch),
+                    ctypes.byref(options),
+                    ctypes.byref(info),
+                    empty,
+                    empty,
+                    empty,
+                ),
+                "querying xTBloom GFN2 SCC state info",
+            )
+            if (
+                info.struct_size != ctypes.sizeof(info)
+                or info.api_version != NATIVE_ABI_VERSION
+                or info.schema_version != GFN2_SCC_STATE_SCHEMA_REDUCED_V1
+                or info.model != _MODEL_GFN2
+                or info.batch_size != 1
+                or info.total_atoms != numbers.size
+                or info.total_shells != scc_state_io.shell_count
+                or info.total_spin_shells != scc_state_io.shell_count
+                or info.total_spin_atoms != numbers.size
+                or info.representation_hash == 0
+            ):
+                raise RuntimeError("incompatible xTBloom GFN2 SCC state info")
+            expected_representation_hash = int(info.representation_hash)
+
+            initial_view_arg = None
+            initial_buffers: tuple[np.ndarray, ...] = ()
+            if scc_state_io.initial_state is not None:
+                n_shells = scc_state_io.shell_count
+                n_atoms = numbers.size
+                packed = scc_state_io.initial_state.values
+                in_qsh = np.ascontiguousarray(packed[:n_shells], dtype=np.float64)
+                in_dip = np.ascontiguousarray(
+                    packed[n_shells : n_shells + 3 * n_atoms], dtype=np.float64
+                )
+                in_quad = np.ascontiguousarray(
+                    packed[n_shells + 3 * n_atoms :], dtype=np.float64
+                )
+                initial_buffers = (in_qsh, in_dip, in_quad)
+                view = _Gfn2SccStateView()
+                self._check_status(
+                    api["xtbloom_gfn2_scc_state_view_init"](
+                        ctypes.byref(view), ctypes.sizeof(view)
+                    ),
+                    "initializing xTBloom GFN2 SCC state view",
+                )
+                if (
+                    view.struct_size != ctypes.sizeof(view)
+                    or view.api_version != NATIVE_ABI_VERSION
+                ):
+                    raise RuntimeError("incompatible xTBloom GFN2 SCC state view")
+                view.schema_version = info.schema_version
+                view.model = info.model
+                view.batch_size = info.batch_size
+                view.total_atoms = info.total_atoms
+                view.total_shells = info.total_shells
+                view.total_orbitals = info.total_orbitals
+                view.total_spin_shells = info.total_spin_shells
+                view.total_spin_atoms = info.total_spin_atoms
+                view.representation_hash = info.representation_hash
+                view.shell_charges = _native_buffer(in_qsh)
+                view.atomic_dipoles = _native_buffer(in_dip)
+                view.atomic_quadrupoles = _native_buffer(in_quad)
+                initial_view_arg = ctypes.byref(view)
+
+            state_export = _Gfn2SccStateExport()
+            self._check_status(
+                api["xtbloom_gfn2_scc_state_export_init"](
+                    ctypes.byref(state_export), ctypes.sizeof(state_export)
+                ),
+                "initializing xTBloom GFN2 SCC state export",
+            )
+            if (
+                state_export.struct_size != ctypes.sizeof(state_export)
+                or state_export.api_version != NATIVE_ABI_VERSION
+            ):
+                raise RuntimeError("incompatible xTBloom GFN2 SCC state export")
+            state_export.shell_charges = _native_output(scc_state_io.shell_charges)
+            state_export.atomic_dipoles = _native_output(scc_state_io.atomic_dipoles)
+            state_export.atomic_quadrupoles = _native_output(
+                scc_state_io.atomic_quadrupoles
+            )
+
+            observation = _Gfn2SccObservation()
+            self._check_status(
+                api["xtbloom_gfn2_scc_observation_init"](
+                    ctypes.byref(observation), ctypes.sizeof(observation)
+                ),
+                "initializing xTBloom GFN2 SCC observation",
+            )
+            if (
+                observation.struct_size != ctypes.sizeof(observation)
+                or observation.api_version != NATIVE_ABI_VERSION
+            ):
+                raise RuntimeError("incompatible xTBloom GFN2 SCC observation")
+            observation.first_residual_rms = _native_output(
+                scc_state_io.first_residual_rms
+            )
+
             fresh_context = self._create_context(backend=_BACKEND_CPU)
             try:
-                status = self._compute_gfn2_scc_io(
-                    fresh_context, ctypes.byref(batch), ctypes.byref(options),
-                    ctypes.byref(result), ctypes.byref(state_io),
+                status = api["xtbloom_compute_gfn2_scc"](
+                    fresh_context,
+                    ctypes.byref(batch),
+                    ctypes.byref(options),
+                    initial_view_arg,
+                    ctypes.byref(result),
+                    ctypes.byref(state_export),
+                    ctypes.byref(observation),
                 )
                 self._check_status(status, "computing xTBloom GFN2 SCC state I/O")
             finally:
                 self._library.xtbloom_context_destroy(fresh_context)
+            del initial_buffers
         else:
             previous_error = self._callback_error
             self._callback_error = None
@@ -1577,6 +1764,16 @@ class NativeSCCBridge(SCCBridge):
             ) from callback_error
         if callback_error is not None:
             raise RuntimeError("DeepXTB callback failed") from callback_error
+        if state_export is not None and scc_state_io is not None:
+            if (
+                state_export.valid != 1
+                or state_export.schema_version != GFN2_SCC_STATE_SCHEMA_REDUCED_V1
+                or int(state_export.representation_hash) != expected_representation_hash
+            ):
+                raise RuntimeError(
+                    "xTBloom returned an invalid exported GFN2 SCC state"
+                )
+            scc_state_io.representation_hash = expected_representation_hash
         return_value = BackendResult(
             energy=float(energies[0]),
             forces=forces if request_forces else np.zeros_like(positions),
@@ -1612,7 +1809,7 @@ class NativeSCCBridge(SCCBridge):
                     "scc_mixer_history": int(options.scc_mixer_history),
                     "scc_mixer_damping": float(options.scc_mixer_damping),
                     "scc_mixer": "modified_broyden",
-                } if state_io is not None else {}),
+                } if scc_state_io is not None else {}),
                 "scc_max_iterations": self.max_scc_iterations,
                 "charge_tolerance": self.charge_tolerance,
                 "energy_tolerance": self.energy_tolerance,
@@ -1730,6 +1927,12 @@ class NativeSCCBridge(SCCBridge):
 
         return self.baseline_singlepoint(structure).energy
 
+    @property
+    def has_gfn2_scc_state_io(self) -> bool:
+        """Whether the loaded xTBloom library exposes upstream GFN2 SCC state I/O."""
+
+        return self._gfn2_scc_api is not None
+
     def gfn2_scc_state_singlepoint(
         self,
         structure: StructureInput,
@@ -1751,38 +1954,36 @@ class NativeSCCBridge(SCCBridge):
             if not isinstance(initial_state, GFN2SCCState):
                 raise TypeError("initial_state must be a GFN2SCCState")
             initial_state._require_geometry(structure)
-        if self._gfn2_scc_io_init is None or self._compute_gfn2_scc_io is None:
+        if not self.has_gfn2_scc_state_io:
             raise RuntimeError("selected xTBloom library lacks GFN2 SCC state I/O")
 
-        state_values = np.full(shell_count + 9 * structure.atomic_numbers.size, np.nan)
-        residual = np.full(1, np.nan)
-        state_io = _Gfn2SccIO()
+        n_atoms = structure.atomic_numbers.size
+        shell_charges = np.full(shell_count, np.nan, dtype=np.float64)
+        atomic_dipoles = np.full(3 * n_atoms, np.nan, dtype=np.float64)
+        atomic_quadrupoles = np.full(6 * n_atoms, np.nan, dtype=np.float64)
+        residual = np.full(1, np.nan, dtype=np.float64)
+        transaction = _Gfn2SccStateTransaction(
+            initial_state=initial_state,
+            shell_count=shell_count,
+            shell_charges=shell_charges,
+            atomic_dipoles=atomic_dipoles,
+            atomic_quadrupoles=atomic_quadrupoles,
+            first_residual_rms=residual,
+        )
         with self._lock:
             if self._context is None:
                 raise RuntimeError("NativeSCCBridge is closed")
-            self._check_status(
-                self._gfn2_scc_io_init(ctypes.byref(state_io), ctypes.sizeof(state_io)),
-                "initializing xTBloom GFN2 SCC state I/O",
-            )
-            if (
-                state_io.struct_size != ctypes.sizeof(state_io)
-                or state_io.api_version != NATIVE_ABI_VERSION
-                or state_io.state_version != GFN2_SCC_STATE_VERSION
-            ):
-                raise RuntimeError("incompatible xTBloom GFN2 SCC state descriptor")
-            if initial_state is not None:
-                state_io.ordered_atomic_numbers = _native_buffer(
-                    initial_state.atomic_numbers
-                )
-                state_io.initial_state = _native_buffer(initial_state.values)
-            state_io.converged_state = _native_output(state_values)
-            state_io.first_residual_rms = _native_output(residual)
             result = self._compute_native(
-                structure, callback_enabled=False, request_forces=request_forces,
-                state_io=state_io,
+                structure,
+                callback_enabled=False,
+                request_forces=request_forces,
+                scc_state_io=transaction,
             )
         if not np.isfinite(residual[0]) or residual[0] < 0:
             raise RuntimeError("xTBloom returned an invalid first SCC residual")
+        state_values = np.concatenate(
+            (shell_charges, atomic_dipoles, atomic_quadrupoles)
+        )
         state = GFN2SCCState(structure, state_values)
         result.metadata.update({
             "initial_state_source": "default" if initial_state is None else "external",

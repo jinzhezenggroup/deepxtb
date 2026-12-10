@@ -1,6 +1,6 @@
 # DeepXTB
 
-**DeepXTB** is a research codebase for machine-learned electronic-structure acceleration and modeling on top of [xTBloom](https://github.com/howhere7/xtbloom) (GFN2-xTB).
+**DeepXTB** is a research codebase for machine-learned electronic-structure acceleration and modeling on top of [xTBloom](https://github.com/jinzhezenggroup/xtbloom) (GFN2-xTB).
 
 The primary focus of the current repository is **geometry-only SCC initial-state prediction**: training `O(3)`-equivariant neural networks to predict converged GFN2-xTB reduced electronic states (shell charges, atomic dipoles, and atomic quadrupoles) directly from molecular geometry, with fast CPU inference kernels and provenance-tracked native xTBloom evaluation.
 
@@ -42,7 +42,7 @@ pip install -e ".[dev]"
 
 ### Native xTBloom Backend (Optional)
 
-Pure-Python modeling, offline training, and portable tests run without the native library. Exporting real GFN2-xTB state labels or running paired native SCC evaluation requires a CPU shared library built from the pinned [howhere7/xtbloom](https://github.com/howhere7/xtbloom) fork (commit `3554cc064baed8f63b84e94d22e2c69010fa6376` for the v1 SCC state I/O API).
+Pure-Python modeling, offline training, and portable tests run without the native library. Exporting real GFN2-xTB state labels or running paired native SCC evaluation requires a CPU shared library built from upstream [jinzhezenggroup/xtbloom](https://github.com/jinzhezenggroup/xtbloom) (commit `f66420b86e7f791ef992209a6a91b92400b1493f` or newer for the public v1 GFN2 SCC initial-state C ABI).
 
 See [docs/native-cpu-reference.md](docs/native-cpu-reference.md) for the clean build procedure, then point DeepXTB to the compiled library and run the preflight check:
 

@@ -42,8 +42,7 @@ class _Library:
 class _FakeBridge:
     native_backend = "cpu"
     electronic_temperature = 0.0
-    _gfn2_scc_io_init = object()
-    _compute_gfn2_scc_io = object()
+    has_gfn2_scc_state_io = True
 
     def __init__(self, library: Path, *, fail_frame: str | None = None) -> None:
         self._library = _Library(library)
