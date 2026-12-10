@@ -50,10 +50,31 @@ def test_missing_state_io_does_not_fall_back() -> None:
     bridge = object.__new__(NativeSCCBridge)
     bridge.native_backend = "cpu"
     bridge.electronic_temperature = 0.0
-    bridge._gfn2_scc_io_init = None
-    bridge._compute_gfn2_scc_io = None
+    bridge._gfn2_scc_api = None
     with pytest.raises(RuntimeError, match="lacks GFN2 SCC state I/O"):
         bridge.gfn2_scc_state_singlepoint(water())
+
+
+def test_upstream_gfn2_scc_abi_struct_sizes() -> None:
+    import ctypes
+
+    from deepxtb.native_abi import (
+        _Gfn2SccObservation,
+        _Gfn2SccStateExport,
+        _Gfn2SccStateInfo,
+        _Gfn2SccStateView,
+    )
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(_Gfn2SccStateInfo) == 80
+        assert ctypes.sizeof(_Gfn2SccStateView) == 224
+        assert ctypes.sizeof(_Gfn2SccStateExport) == 224
+        assert ctypes.sizeof(_Gfn2SccObservation) == 184
+    else:
+        assert ctypes.sizeof(_Gfn2SccStateInfo) == 80
+        assert ctypes.sizeof(_Gfn2SccStateView) == 176
+        assert ctypes.sizeof(_Gfn2SccStateExport) == 176
+        assert ctypes.sizeof(_Gfn2SccObservation) == 128
 
 
 @pytest.mark.native_cpu
@@ -74,7 +95,7 @@ def test_cpu_gfn2_state_export_replay_and_perturbation(
         projection_mode="native-shell",
     )
     try:
-        if bridge._compute_gfn2_scc_io is None or bridge._gfn2_scc_io_init is None:
+        if not bridge.has_gfn2_scc_state_io:
             message = "xTBloom library lacks the GFN2 SCC state I/O capability"
             if pytestconfig.getoption("require_native"):
                 pytest.fail(message)

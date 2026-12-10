@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 
 NATIVE_ABI_VERSION = 1
+GFN2_SCC_STATE_SCHEMA_REDUCED_V1 = 1
 
 
 class _ContextOptions(ctypes.Structure):
@@ -111,18 +112,92 @@ class _BatchResult(ctypes.Structure):
     ]
 
 
-class _Gfn2SccIO(ctypes.Structure):
-    """Caller-owned reduced GFN2 SCC state descriptor from fork ABI v1."""
+class _Gfn2SccStateInfo(ctypes.Structure):
+    """ctypes mirror of ``xtbloom_gfn2_scc_state_info_t`` ABI version 1."""
 
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
         ("api_version", ctypes.c_uint32),
-        ("state_version", ctypes.c_uint32),
+        ("schema_version", ctypes.c_int32),
+        ("model", ctypes.c_int32),
+        ("batch_size", ctypes.c_int64),
+        ("total_atoms", ctypes.c_int64),
+        ("total_shells", ctypes.c_int64),
+        ("total_orbitals", ctypes.c_int64),
+        ("total_spin_shells", ctypes.c_int64),
+        ("total_spin_atoms", ctypes.c_int64),
+        ("total_hamiltonian_elements", ctypes.c_int64),
+        ("representation_hash", ctypes.c_uint64),
+    ]
+
+
+class _Gfn2SccStateView(ctypes.Structure):
+    """ctypes mirror of ``xtbloom_gfn2_scc_state_view_t`` ABI version 1."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("schema_version", ctypes.c_int32),
+        ("model", ctypes.c_int32),
+        ("batch_size", ctypes.c_int64),
+        ("total_atoms", ctypes.c_int64),
+        ("total_shells", ctypes.c_int64),
+        ("total_orbitals", ctypes.c_int64),
+        ("total_spin_shells", ctypes.c_int64),
+        ("total_spin_atoms", ctypes.c_int64),
+        ("representation_hash", ctypes.c_uint64),
+        ("flags", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32),
-        ("ordered_atomic_numbers", _ConstBuffer),
-        ("initial_state", _ConstBuffer),
-        ("converged_state", _Buffer),
+        ("shell_offsets", _ConstBuffer),
+        ("orbital_offsets", _ConstBuffer),
+        ("valence_electrons", _ConstBuffer),
+        ("shell_charges", _ConstBuffer),
+        ("atomic_dipoles", _ConstBuffer),
+        ("atomic_quadrupoles", _ConstBuffer),
+    ]
+
+
+class _Gfn2SccStateExport(ctypes.Structure):
+    """ctypes mirror of ``xtbloom_gfn2_scc_state_export_t`` ABI version 1."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("schema_version", ctypes.c_int32),
+        ("model", ctypes.c_int32),
+        ("batch_size", ctypes.c_int64),
+        ("total_atoms", ctypes.c_int64),
+        ("total_shells", ctypes.c_int64),
+        ("total_orbitals", ctypes.c_int64),
+        ("total_spin_shells", ctypes.c_int64),
+        ("total_spin_atoms", ctypes.c_int64),
+        ("representation_hash", ctypes.c_uint64),
+        ("valid", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("shell_offsets", _Buffer),
+        ("orbital_offsets", _Buffer),
+        ("valence_electrons", _Buffer),
+        ("shell_charges", _Buffer),
+        ("atomic_dipoles", _Buffer),
+        ("atomic_quadrupoles", _Buffer),
+    ]
+
+
+class _Gfn2SccObservation(ctypes.Structure):
+    """ctypes mirror of ``xtbloom_gfn2_scc_observation_t`` ABI version 1."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("consumed_shell_charges", _Buffer),
+        ("consumed_atomic_charges", _Buffer),
+        ("consumed_atomic_dipoles", _Buffer),
+        ("consumed_atomic_quadrupoles", _Buffer),
+        ("first_hamiltonian", _Buffer),
         ("first_residual_rms", _Buffer),
+        ("first_residual_max", _Buffer),
     ]
 
 

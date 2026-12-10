@@ -31,15 +31,17 @@ repository work.
 
 ## xTBloom source
 
-Use [howhere7/xtbloom](https://github.com/howhere7/xtbloom) for all new
-DeepXTB development, builds and validation that use xTBloom. Pin the full
-published fork commit, build in an isolated checkout, and record the exact
-source, header and shared-library identities. Use the fork build for any
-Python adapter used alongside it. Upstream references can still identify
-historical evidence and source lineage.
+Use upstream [jinzhezenggroup/xtbloom](https://github.com/jinzhezenggroup/xtbloom)
+for all new DeepXTB CPU development, builds and validation that use xTBloom
+(starting from commit `f66420b86e7f791ef992209a6a91b92400b1493f` for the public
+caller-owned GFN2 SCC initial-state C ABI). Pin the full published commit, build
+in an isolated checkout, and record the exact source, header and shared-library
+identities. Use the pinned build for any Python adapter used alongside it.
+Historical evidence from the earlier [howhere7/xtbloom](https://github.com/howhere7/xtbloom)
+fork remains valid as source lineage for recorded runs.
 
-On n4, fetch the fork by Git and check out the pinned commit. Use a Git
-bundle transferred from a trusted fork checkout when n4 cannot reach GitHub.
+On n4, fetch upstream xTBloom by Git and check out the pinned commit. Use a Git
+bundle transferred from a trusted checkout when n4 cannot reach GitHub.
 Build the shared library in a Slurm compute allocation and select it explicitly
 with `DEEPXTB_XTBLOOM_LIBRARY` or the command's `--library` argument.
 [CPU build procedure](docs/native-cpu-reference.md)

@@ -6,31 +6,34 @@ calculation from the same CPU shared library. It uses the published
 and the C ABI v1 in `include/xtbloom/xtbloom.h`. No xTBloom Python package
 is needed for this route.
 
-## Fetch the fork
+## Fetch upstream xTBloom
 
-Use the [DeepXTB xTBloom fork](https://github.com/howhere7/xtbloom) and pin a
-full commit SHA. The commands below select the historical CPU reference
+Use upstream [jinzhezenggroup/xtbloom](https://github.com/jinzhezenggroup/xtbloom)
+and pin a full commit SHA. The commands below select the historical CPU reference
 revision for reproducing its recorded checks. For new work, set `revision`
-to the published fork commit required by the task and run the same build
+to the published upstream commit required by the task and run the same build
 and acceptance steps.
 
-For the caller-owned GFN2 SCC state v1 API, use fork commit
-[`3554cc064baed8f63b84e94d22e2c69010fa6376`](https://github.com/howhere7/xtbloom/tree/3554cc064baed8f63b84e94d22e2c69010fa6376).
-Its CPU FP64 native acceptance exercised default, replayed and perturbed
-starts for neutral singlet water at zero electronic temperature.
-[Fork API and acceptance](https://github.com/howhere7/xtbloom/pull/1)
+For the caller-owned GFN2 SCC state v1 API (`xtbloom_compute_gfn2_scc`), use
+upstream commit
+[`f66420b86e7f791ef992209a6a91b92400b1493f`](https://github.com/jinzhezenggroup/xtbloom/tree/f66420b86e7f791ef992209a6a91b92400b1493f)
+([upstream PR #583](https://github.com/jinzhezenggroup/xtbloom/pull/583), closing
+[#570](https://github.com/jinzhezenggroup/xtbloom/issues/570)) or a newer pinned
+`main` commit. Historical fork runs built from
+`howhere7/xtbloom@3554cc064baed8f63b84e94d22e2c69010fa6376` remain recorded as
+lineage only.
 
 On a machine with GitHub access, make a bundle when the target cannot fetch
-the fork. Keep the revision reachable from a named fork branch, bundle the
+from GitHub. Keep the revision reachable from a named branch, bundle the
 branch, and transfer it to the target with the source hash recorded.
 
 ```bash
-git -C "$fork_checkout" fetch origin --tags
-version_tag=$(git -C "$fork_checkout" describe --tags --match 'v*' --abbrev=0 \
-  "refs/remotes/origin/$fork_branch")
-git -C "$fork_checkout" bundle create "$bundle" \
-  "refs/remotes/origin/$fork_branch" "refs/tags/$version_tag"
-git -C "$fork_checkout" bundle list-heads "$bundle"
+git -C "$xtbloom_checkout" fetch origin --tags
+version_tag=$(git -C "$xtbloom_checkout" describe --tags --match 'v*' --abbrev=0 \
+  "refs/remotes/origin/$branch")
+git -C "$xtbloom_checkout" bundle create "$bundle" \
+  "refs/remotes/origin/$branch" "refs/tags/$version_tag"
+git -C "$xtbloom_checkout" bundle list-heads "$bundle"
 rsync -anvi "$bundle" n4:"$remote_bundle"
 rsync -avi "$bundle" n4:"$remote_bundle"
 ```
@@ -43,8 +46,8 @@ resulting shared library directly.
 
 ```bash
 git init "$src"
-git -C "$src" remote add origin https://github.com/howhere7/xtbloom.git
-git -C "$src" fetch "$remote_bundle" "refs/remotes/origin/$fork_branch" \
+git -C "$src" remote add origin https://github.com/jinzhezenggroup/xtbloom.git
+git -C "$src" fetch "$remote_bundle" "refs/remotes/origin/$branch" \
   "refs/tags/$version_tag:refs/tags/$version_tag"
 git -C "$src" checkout --detach "$revision"
 test "$(git -C "$src" rev-parse HEAD)" = "$revision"
@@ -61,7 +64,7 @@ Use a new build directory outside the source and keep the provider available
 at runtime.
 
 Use a full Git clone so CMake can derive the version from the source history.
-The [GitHub source archive for the same commit](https://api.github.com/repos/howhere7/xtbloom/tarball/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
+The [GitHub source archive for the same commit](https://api.github.com/repos/jinzhezenggroup/xtbloom/tarball/2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3)
 can also be used. Extract it into a new directory and verify the `node:`
 entry in its expanded `.git_archival.txt` matches the pinned revision
 before running the same build commands.
@@ -72,8 +75,8 @@ set -euo pipefail
 native_root=$(mktemp -d "${TMPDIR:-/tmp}/deepxtb-native-cpu.XXXXXX")
 src="$native_root/xtbloom"
 build="$native_root/build"
-revision=2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3
-git clone https://github.com/howhere7/xtbloom.git "$src"
+revision=f66420b86e7f791ef992209a6a91b92400b1493f
+git clone https://github.com/jinzhezenggroup/xtbloom.git "$src"
 git -C "$src" checkout --detach "$revision"
 test "$(git -C "$src" rev-parse HEAD)" = "$revision"
 test -z "$(git -C "$src" status --porcelain)"

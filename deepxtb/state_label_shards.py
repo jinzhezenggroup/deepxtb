@@ -144,7 +144,7 @@ def export_sharded_state_labels(
     dataset, splits, partitions, identity = _cohort(Path(geometry_manifest))
     if bridge.native_backend != "cpu" or bridge.electronic_temperature != 0.0:
         raise ValueError("state-label shards require zero-temperature CPU SCC")
-    if bridge._gfn2_scc_io_init is None or bridge._compute_gfn2_scc_io is None:
+    if not bridge.has_gfn2_scc_state_io:
         raise RuntimeError("selected xTBloom library lacks GFN2 SCC state I/O")
     settings = _settings(bridge.calculation_settings.as_dict())
     provenance = {
