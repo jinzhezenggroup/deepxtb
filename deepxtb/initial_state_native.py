@@ -25,11 +25,14 @@ from .initial_state import GFN2SCCState
 from .prediction import file_hash
 
 if TYPE_CHECKING:
-    from .initial_state_model import LocalEquivariantInitialStateModel
+    from .initial_state_model import (
+        LocalEquivariantInitialStateModel,
+        LocalEquivariantV2InitialStateModel,
+    )
 
 DEEPXTB_INITIAL_STATE_KERNEL_ENV = "DEEPXTB_INITIAL_STATE_KERNEL_LIBRARY"
 DEEPXTB_KERNEL_CACHE_ENV = "DEEPXTB_KERNEL_CACHE_DIR"
-INITIAL_STATE_KERNEL_ABI_VERSION = 1
+INITIAL_STATE_KERNEL_ABI_VERSION = 2
 
 _STATUS_OK = 0
 _STATUS_INVALID_ARG = -1
@@ -237,6 +240,66 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int32,  # out_len
     ]
     lib.deepxtb_local_eq_v1_predict.restype = ctypes.c_int32
+
+    lib.deepxtb_local_eq_v2_create.argtypes = [
+        ctypes.c_int32,  # hidden_dim
+        ctypes.c_int32,  # radial_centers
+        ctypes.c_int32,  # num_layers
+        ctypes.c_int32,  # lr_channels
+        ctypes.c_int32,  # num_lr_layers
+        ctypes.c_double,  # cutoff
+        ctypes.c_double,  # radial_width
+        _DOUBLE_PTR,  # centers
+        _DOUBLE_PTR,  # embedding_weight
+        _DOUBLE_PTR_PTR,  # layer_edge_w0
+        _DOUBLE_PTR_PTR,  # layer_edge_b0
+        _DOUBLE_PTR_PTR,  # layer_edge_w2
+        _DOUBLE_PTR_PTR,  # layer_edge_b2
+        _DOUBLE_PTR_PTR,  # layer_mix_u
+        _DOUBLE_PTR_PTR,  # layer_mix_w
+        _DOUBLE_PTR_PTR,  # layer_mix_a
+        _DOUBLE_PTR_PTR,  # layer_mix_b
+        _DOUBLE_PTR_PTR,  # layer_upd_w0
+        _DOUBLE_PTR_PTR,  # layer_upd_b0
+        _DOUBLE_PTR_PTR,  # layer_upd_w2
+        _DOUBLE_PTR_PTR,  # layer_upd_b2
+        _DOUBLE_PTR_PTR,  # lr_charge_w
+        _DOUBLE_PTR_PTR,  # lr_charge_b
+        _DOUBLE_PTR_PTR,  # lr_sigma
+        _DOUBLE_PTR_PTR,  # lr_kappa
+        _DOUBLE_PTR_PTR,  # lr_s_w0
+        _DOUBLE_PTR_PTR,  # lr_s_b0
+        _DOUBLE_PTR_PTR,  # lr_s_w2
+        _DOUBLE_PTR_PTR,  # lr_s_b2
+        _DOUBLE_PTR_PTR,  # lr_v_proj
+        _DOUBLE_PTR_PTR,  # lr_v_gate_w
+        _DOUBLE_PTR_PTR,  # lr_v_gate_b
+        _DOUBLE_PTR_PTR,  # lr_t_proj
+        _DOUBLE_PTR_PTR,  # lr_t_gate_w
+        _DOUBLE_PTR_PTR,  # lr_t_gate_b
+        _DOUBLE_PTR,  # atom_w0
+        _DOUBLE_PTR,  # atom_b0
+        _DOUBLE_PTR,  # atom_w2
+        _DOUBLE_PTR,  # atom_b2
+        _DOUBLE_PTR,  # dipole_w
+        _DOUBLE_PTR,  # quad_w
+        ctypes.c_int32,  # use_fp32
+        ctypes.POINTER(_VOID_PTR),  # out_plan
+    ]
+    lib.deepxtb_local_eq_v2_create.restype = ctypes.c_int32
+
+    lib.deepxtb_local_eq_v2_destroy.argtypes = [_VOID_PTR]
+    lib.deepxtb_local_eq_v2_destroy.restype = None
+
+    lib.deepxtb_local_eq_v2_predict.argtypes = [
+        _VOID_PTR,
+        ctypes.c_int32,
+        _INT32_PTR,
+        _DOUBLE_PTR,
+        _DOUBLE_PTR,
+        ctypes.c_int32,
+    ]
+    lib.deepxtb_local_eq_v2_predict.restype = ctypes.c_int32
     return lib
 
 
@@ -323,7 +386,10 @@ class CompiledLocalEquivariantPredictor:
 
     def __init__(
         self,
-        model: LocalEquivariantInitialStateModel,
+        model: (
+            LocalEquivariantInitialStateModel
+            | LocalEquivariantV2InitialStateModel
+        ),
         *,
         precision: str = "fp64",
         library_path: str | Path | None = None,
@@ -331,12 +397,23 @@ class CompiledLocalEquivariantPredictor:
         cxx: str | None = None,
         march_native: bool = True,
     ) -> None:
-        from .initial_state_model import LocalEquivariantInitialStateModel
+        from .initial_state_model import (
+            LocalEquivariantInitialStateModel,
+            LocalEquivariantV2InitialStateModel,
+        )
 
-        if not isinstance(model, LocalEquivariantInitialStateModel):
+        is_v2 = isinstance(model, LocalEquivariantV2InitialStateModel)
+        if not isinstance(
+            model,
+            (
+                LocalEquivariantInitialStateModel,
+                LocalEquivariantV2InitialStateModel,
+            ),
+        ):
             raise TypeError(
                 "CompiledLocalEquivariantPredictor requires a "
-                "LocalEquivariantInitialStateModel"
+                "LocalEquivariantInitialStateModel or "
+                "LocalEquivariantV2InitialStateModel"
             )
         parameter = next(model.parameters())
         if (
@@ -407,37 +484,124 @@ class CompiledLocalEquivariantPredictor:
             digest.update(arr.astype("<f8", copy=False).tobytes())
 
         plan_ptr = _VOID_PTR()
-        status = int(
-            lib.deepxtb_local_eq_v1_create(
-                int(model.hidden_dim),
-                int(model.radial_centers),
-                int(model.num_layers),
-                float(model.cutoff),
-                float(model.radial_width),
-                centers.ctypes.data_as(_DOUBLE_PTR),
-                embedding.ctypes.data_as(_DOUBLE_PTR),
-                _ptr_array(edge_w0_list),
-                _ptr_array(edge_b0_list),
-                _ptr_array(edge_w2_list),
-                _ptr_array(edge_b2_list),
-                _ptr_array(mix_u_list),
-                _ptr_array(mix_w_list),
-                _ptr_array(mix_a_list),
-                _ptr_array(mix_b_list),
-                _ptr_array(upd_w0_list),
-                _ptr_array(upd_b0_list),
-                _ptr_array(upd_w2_list),
-                _ptr_array(upd_b2_list),
-                atom_w0.ctypes.data_as(_DOUBLE_PTR),
-                atom_b0.ctypes.data_as(_DOUBLE_PTR),
-                atom_w2.ctypes.data_as(_DOUBLE_PTR),
-                atom_b2.ctypes.data_as(_DOUBLE_PTR),
-                dipole_w.ctypes.data_as(_DOUBLE_PTR),
-                quad_w.ctypes.data_as(_DOUBLE_PTR),
-                1 if precision == "fp32" else 0,
-                ctypes.byref(plan_ptr),
+        if not is_v2:
+            status = int(
+                lib.deepxtb_local_eq_v1_create(
+                    int(model.hidden_dim),
+                    int(model.radial_centers),
+                    int(model.num_layers),
+                    float(model.cutoff),
+                    float(model.radial_width),
+                    centers.ctypes.data_as(_DOUBLE_PTR),
+                    embedding.ctypes.data_as(_DOUBLE_PTR),
+                    _ptr_array(edge_w0_list),
+                    _ptr_array(edge_b0_list),
+                    _ptr_array(edge_w2_list),
+                    _ptr_array(edge_b2_list),
+                    _ptr_array(mix_u_list),
+                    _ptr_array(mix_w_list),
+                    _ptr_array(mix_a_list),
+                    _ptr_array(mix_b_list),
+                    _ptr_array(upd_w0_list),
+                    _ptr_array(upd_b0_list),
+                    _ptr_array(upd_w2_list),
+                    _ptr_array(upd_b2_list),
+                    atom_w0.ctypes.data_as(_DOUBLE_PTR),
+                    atom_b0.ctypes.data_as(_DOUBLE_PTR),
+                    atom_w2.ctypes.data_as(_DOUBLE_PTR),
+                    atom_b2.ctypes.data_as(_DOUBLE_PTR),
+                    dipole_w.ctypes.data_as(_DOUBLE_PTR),
+                    quad_w.ctypes.data_as(_DOUBLE_PTR),
+                    1 if precision == "fp32" else 0,
+                    ctypes.byref(plan_ptr),
+                )
             )
-        )
+        else:
+            lr_charge_w_list: list[np.ndarray] = []
+            lr_charge_b_list: list[np.ndarray] = []
+            lr_sigma_list: list[np.ndarray] = []
+            lr_kappa_list: list[np.ndarray] = []
+            lr_s_w0_list: list[np.ndarray] = []
+            lr_s_b0_list: list[np.ndarray] = []
+            lr_s_w2_list: list[np.ndarray] = []
+            lr_s_b2_list: list[np.ndarray] = []
+            lr_v_proj_list: list[np.ndarray] = []
+            lr_v_gate_w_list: list[np.ndarray] = []
+            lr_v_gate_b_list: list[np.ndarray] = []
+            lr_t_proj_list: list[np.ndarray] = []
+            lr_t_gate_w_list: list[np.ndarray] = []
+            lr_t_gate_b_list: list[np.ndarray] = []
+
+            for lr in model.lr_layers:
+                sigma_t, kappa_t = lr._effective_radii_and_kappas()
+                lr_tensors = (
+                    (lr_charge_w_list, lr.charge_head.weight),
+                    (lr_charge_b_list, lr.charge_head.bias),
+                    (lr_sigma_list, sigma_t),
+                    (lr_kappa_list, kappa_t),
+                    (lr_s_w0_list, lr.s_mlp[0].weight),
+                    (lr_s_b0_list, lr.s_mlp[0].bias),
+                    (lr_s_w2_list, lr.s_mlp[2].weight),
+                    (lr_s_b2_list, lr.s_mlp[2].bias),
+                    (lr_v_proj_list, lr.v_proj.weight),
+                    (lr_v_gate_w_list, lr.v_gate.weight),
+                    (lr_v_gate_b_list, lr.v_gate.bias),
+                    (lr_t_proj_list, lr.t_proj.weight),
+                    (lr_t_gate_w_list, lr.t_gate.weight),
+                    (lr_t_gate_b_list, lr.t_gate.bias),
+                )
+                for target_list, tensor in lr_tensors:
+                    arr = _as_f64_contiguous(tensor)
+                    target_list.append(arr)
+                    digest.update(arr.astype("<f8", copy=False).tobytes())
+
+            status = int(
+                lib.deepxtb_local_eq_v2_create(
+                    int(model.hidden_dim),
+                    int(model.radial_centers),
+                    int(model.num_layers),
+                    int(model.lr_channels),
+                    int(len(model.lr_layers)),
+                    float(model.cutoff),
+                    float(model.radial_width),
+                    centers.ctypes.data_as(_DOUBLE_PTR),
+                    embedding.ctypes.data_as(_DOUBLE_PTR),
+                    _ptr_array(edge_w0_list),
+                    _ptr_array(edge_b0_list),
+                    _ptr_array(edge_w2_list),
+                    _ptr_array(edge_b2_list),
+                    _ptr_array(mix_u_list),
+                    _ptr_array(mix_w_list),
+                    _ptr_array(mix_a_list),
+                    _ptr_array(mix_b_list),
+                    _ptr_array(upd_w0_list),
+                    _ptr_array(upd_b0_list),
+                    _ptr_array(upd_w2_list),
+                    _ptr_array(upd_b2_list),
+                    _ptr_array(lr_charge_w_list),
+                    _ptr_array(lr_charge_b_list),
+                    _ptr_array(lr_sigma_list),
+                    _ptr_array(lr_kappa_list),
+                    _ptr_array(lr_s_w0_list),
+                    _ptr_array(lr_s_b0_list),
+                    _ptr_array(lr_s_w2_list),
+                    _ptr_array(lr_s_b2_list),
+                    _ptr_array(lr_v_proj_list),
+                    _ptr_array(lr_v_gate_w_list),
+                    _ptr_array(lr_v_gate_b_list),
+                    _ptr_array(lr_t_proj_list),
+                    _ptr_array(lr_t_gate_w_list),
+                    _ptr_array(lr_t_gate_b_list),
+                    atom_w0.ctypes.data_as(_DOUBLE_PTR),
+                    atom_b0.ctypes.data_as(_DOUBLE_PTR),
+                    atom_w2.ctypes.data_as(_DOUBLE_PTR),
+                    atom_b2.ctypes.data_as(_DOUBLE_PTR),
+                    dipole_w.ctypes.data_as(_DOUBLE_PTR),
+                    quad_w.ctypes.data_as(_DOUBLE_PTR),
+                    1 if precision == "fp32" else 0,
+                    ctypes.byref(plan_ptr),
+                )
+            )
         if status != _STATUS_OK or not plan_ptr.value:
             raise RuntimeError(
                 f"failed to initialize C++ initial-state plan (status={status})"
@@ -445,6 +609,7 @@ class CompiledLocalEquivariantPredictor:
 
         self._lib = lib
         self._plan = plan_ptr
+        self._is_v2 = is_v2
         self.precision = precision
         self.architecture = model.architecture
         self.weights_sha256 = digest.hexdigest()
@@ -460,7 +625,10 @@ class CompiledLocalEquivariantPredictor:
         plan = getattr(self, "_plan", None)
         if plan is not None:
             self._plan = None
-            self._lib.deepxtb_local_eq_v1_destroy(plan)
+            if getattr(self, "_is_v2", False):
+                self._lib.deepxtb_local_eq_v2_destroy(plan)
+            else:
+                self._lib.deepxtb_local_eq_v1_destroy(plan)
 
     def __enter__(self) -> CompiledLocalEquivariantPredictor:
         return self
@@ -497,8 +665,13 @@ class CompiledLocalEquivariantPredictor:
 
         positions = np.ascontiguousarray(structure.positions, dtype=np.float64)
         out = np.empty(shell_count + 9 * natom, dtype=np.float64)
+        predict_fn = (
+            self._lib.deepxtb_local_eq_v2_predict
+            if self._is_v2
+            else self._lib.deepxtb_local_eq_v1_predict
+        )
         status = int(
-            self._lib.deepxtb_local_eq_v1_predict(
+            predict_fn(
                 self._plan,
                 natom,
                 numbers.ctypes.data_as(_INT32_PTR),

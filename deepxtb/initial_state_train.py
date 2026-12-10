@@ -100,6 +100,7 @@ def _loss(
     model: InitialStateModel,
     frame: StateFrame,
     scale: torch.Tensor,
+    block_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     structure = frame.frame.as_structure_input()
     output = model(structure)
@@ -111,25 +112,85 @@ def _loss(
     error = _block_errors(
         output.values, target, output.shell_count, structure.atomic_numbers.size
     )
-    return (error / scale.square()).mean()
+    normalized = error / scale.square()
+    if block_weights is None:
+        return normalized.mean()
+    return (normalized * block_weights).sum() / block_weights.sum()
+
+
+def _materialize_partition(
+    frames: tuple[StateFrame, ...],
+) -> tuple[SupervisedStateFrame, ...]:
+    """Read and hash-verify each label once, keeping immutable arrays in RAM."""
+
+    return tuple(
+        item
+        if isinstance(item, SupervisedStateFrame)
+        else SupervisedStateFrame(item.frame, item.state, item.partition)
+        for item in frames
+    )
+
+
+def _batch_loss(
+    model: InitialStateModel,
+    frames: list[StateFrame] | tuple[StateFrame, ...],
+    scale: torch.Tensor,
+    block_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not hasattr(model, "forward_batch") or len(frames) <= 1:
+        return torch.stack([
+            _loss(model, item, scale, block_weights) for item in frames
+        ]).mean()
+    parameter = next(model.parameters())
+    structures = [item.frame.as_structure_input() for item in frames]
+    outputs = model.forward_batch(structures)
+    inv_scale2 = 1.0 / scale.square()
+    losses = []
+    for output, item, structure in zip(outputs, frames, structures, strict=True):
+        target = torch.as_tensor(
+            item.state.values.copy(), device=parameter.device, dtype=parameter.dtype
+        )
+        error = _block_errors(
+            output.values, target, output.shell_count, structure.atomic_numbers.size
+        )
+        normalized = error * inv_scale2
+        if block_weights is None:
+            losses.append(normalized.mean())
+        else:
+            losses.append((normalized * block_weights).sum() / block_weights.sum())
+    return torch.stack(losses).mean()
 
 
 @torch.no_grad()
 def _mean_loss(
     model: InitialStateModel,
-    frames: tuple[StateFrame, ...], scale: torch.Tensor,
+    frames: tuple[StateFrame, ...],
+    scale: torch.Tensor,
+    block_weights: torch.Tensor | None = None,
+    *,
+    batch_size: int = 16,
 ) -> float:
     if not frames:
         return math.nan
-    return math.fsum(
-        float(_loss(model, item, scale).item()) for item in frames
-    ) / len(frames)
+    if not hasattr(model, "forward_batch") or batch_size <= 1:
+        return math.fsum(
+            float(_loss(model, item, scale, block_weights).item()) for item in frames
+        ) / len(frames)
+    total = 0.0
+    for start in range(0, len(frames), batch_size):
+        chunk = frames[start : start + batch_size]
+        total += float(
+            _batch_loss(model, chunk, scale, block_weights).item()
+        ) * len(chunk)
+    return total / len(frames)
 
 
 @torch.no_grad()
 def _metrics(
     model: InitialStateModel,
     frames: tuple[StateFrame, ...],
+    *,
+    batch_size: int = 16,
 ) -> dict:
     if not frames:
         return {"passed": 0, "shell_rmse_e": None,
@@ -137,23 +198,31 @@ def _metrics(
                 "max_abs_shell_charge_sum_e": None}
     errors = np.zeros(3, dtype=np.float64)
     charge_error = 0.0
-    for item in frames:
-        structure = item.frame.as_structure_input()
-        output = model(structure)
-        state = item.state
-        target = torch.as_tensor(
-            state.values.copy(), device=output.values.device,
-            dtype=output.values.dtype,
+    use_batch = hasattr(model, "forward_batch") and batch_size > 1
+    step = batch_size if use_batch else 1
+    for start in range(0, len(frames), step):
+        chunk = frames[start : start + step]
+        structures = [item.frame.as_structure_input() for item in chunk]
+        outputs = (
+            model.forward_batch(structures)
+            if use_batch and len(chunk) > 1
+            else [model(st) for st in structures]
         )
-        errors += _block_errors(
-            output.values, target, output.shell_count, structure.atomic_numbers.size
-        ).cpu().numpy()
-        charge_error = max(charge_error, abs(float(
-            output.values[: output.shell_count].sum().item()
-        )))
-        # This also checks that a fresh structure can consume the predicted v1
-        # representation without performing a native SCC calculation.
-        output.to_native(structure)
+        for item, structure, output in zip(chunk, structures, outputs, strict=True):
+            state = item.state
+            target = torch.as_tensor(
+                state.values.copy(), device=output.values.device,
+                dtype=output.values.dtype,
+            )
+            errors += _block_errors(
+                output.values, target, output.shell_count, structure.atomic_numbers.size
+            ).cpu().numpy()
+            charge_error = max(charge_error, abs(float(
+                output.values[: output.shell_count].sum().item()
+            )))
+            # This also checks that a fresh structure can consume the predicted v1
+            # representation without performing a native SCC calculation.
+            output.to_native(structure)
     rmse = np.sqrt(errors / len(frames))
     return {
         "passed": len(frames),
@@ -226,13 +295,20 @@ def _scheduled_learning_rate(
     epoch: int,
     total_epochs: int,
     schedule: str,
+    warmup_epochs: int = 0,
 ) -> float:
     """Return the deterministic learning rate for one 1-based epoch."""
 
+    if warmup_epochs < 0:
+        raise ValueError("warmup_epochs must be nonnegative")
+    if warmup_epochs > 0 and epoch <= warmup_epochs:
+        return float(base_lr) * (epoch / warmup_epochs)
     if schedule == "constant" or total_epochs <= 1:
         return float(base_lr)
     if schedule == "cosine":
-        progress = (epoch - 1) / (total_epochs - 1)
+        eff_total = max(total_epochs - warmup_epochs, 1)
+        eff_epoch = epoch - warmup_epochs
+        progress = (eff_epoch - 1) / max(eff_total - 1, 1) if eff_total > 1 else 1.0
         min_lr = 0.01 * float(base_lr)
         return min_lr + 0.5 * (float(base_lr) - min_lr) * (
             1.0 + math.cos(math.pi * progress)
@@ -255,8 +331,12 @@ def run_training(
     architecture: str = "baseline-v1",
     num_layers: int = 3,
     cutoff: float = 10.0,
+    lr_channels: int = 8,
     grad_clip: float | None = None,
     lr_schedule: str = "constant",
+    warmup_epochs: int = 0,
+    weight_decay: float = 0.0,
+    block_loss_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
     batch_size: int = 16,
     shuffle: bool = True,
     checkpoint_every: int = 100,
@@ -288,10 +368,15 @@ def run_training(
         raise ValueError("learning_rate must be finite and positive")
     if architecture == "baseline":
         architecture = "baseline-v1"
-    if architecture not in {"baseline-v1", "local-equivariant-v1"}:
+    if architecture not in {
+        "baseline-v1", "local-equivariant-v1", "local-equivariant-v2",
+    }:
         raise ValueError(
-            "architecture must be 'baseline-v1' or 'local-equivariant-v1'"
+            "architecture must be 'baseline-v1', 'local-equivariant-v1', "
+            "or 'local-equivariant-v2'"
         )
+    if type(lr_channels) is not int or lr_channels < 1:
+        raise ValueError("lr_channels must be a positive integer")
     if grad_clip is not None and (
         not isinstance(grad_clip, (float, int))
         or isinstance(grad_clip, bool)
@@ -301,6 +386,20 @@ def run_training(
         raise ValueError("grad_clip must be a finite positive number")
     if lr_schedule not in {"constant", "cosine"}:
         raise ValueError("lr_schedule must be 'constant' or 'cosine'")
+    if type(warmup_epochs) is not int or warmup_epochs < 0 or warmup_epochs >= epochs:
+        raise ValueError("warmup_epochs must be an integer in [0, epochs)")
+    if (
+        not isinstance(weight_decay, (float, int))
+        or isinstance(weight_decay, bool)
+        or not math.isfinite(weight_decay)
+        or weight_decay < 0
+    ):
+        raise ValueError("weight_decay must be finite and nonnegative")
+    weights_tuple = tuple(float(w) for w in block_loss_weights)
+    if len(weights_tuple) != 3 or any(
+        not math.isfinite(w) or w <= 0 for w in weights_tuple
+    ):
+        raise ValueError("block_loss_weights must be three finite positive numbers")
     try:
         selected = torch.device(device)
     except (RuntimeError, ValueError) as error:
@@ -331,20 +430,38 @@ def run_training(
         radial_centers=radial_centers,
         num_layers=num_layers,
         cutoff=cutoff,
+        lr_channels=lr_channels,
     ).to(selected)
     parameter = next(model.parameters())
     if parameter.device.type != "cuda" or parameter.dtype != torch.float64:
         raise RuntimeError("actual initial-state model is not CUDA FP64")
-    scales = _normalization(dataset.partitions["train"])
+    # Materialize verified immutable labels in RAM once to avoid repeated disk
+    # reads and redundant SHA-256 hashing across epochs.
+    train_frames = _materialize_partition(dataset.partitions["train"])
+    val_frames = _materialize_partition(dataset.partitions["validation"])
+    test_frames = _materialize_partition(dataset.partitions["test"])
+    scales = _normalization(train_frames)
     scale = torch.as_tensor(scales, device=selected, dtype=torch.float64)
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
+    block_weights_tensor = (
+        None
+        if weights_tuple == (1.0, 1.0, 1.0)
+        else torch.as_tensor(weights_tuple, device=selected, dtype=torch.float64)
+    )
+    if weight_decay > 0.0:
+        optimizer: torch.optim.Optimizer = torch.optim.AdamW(
+            model.parameters(), lr=float(learning_rate),
+            weight_decay=float(weight_decay),
+        )
+        optimizer_name = "AdamW"
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
+        optimizer_name = "Adam"
     history = []
     best_loss = math.inf
     best_state = None
     best_epoch = None
     updates = 0
     sampler = torch.Generator(device="cpu").manual_seed(seed)
-    train_frames = dataset.partitions["train"]
     train_count = len(train_frames)
     train_start = time.monotonic()
     torch.cuda.reset_peak_memory_stats(selected)
@@ -367,10 +484,18 @@ def run_training(
         optimization_contract["architecture"] = architecture
         optimization_contract["num_layers"] = num_layers
         optimization_contract["cutoff"] = float(cutoff)
+    if architecture == "local-equivariant-v2":
+        optimization_contract["lr_channels"] = lr_channels
     if grad_clip is not None:
         optimization_contract["grad_clip"] = float(grad_clip)
     if lr_schedule != "constant":
         optimization_contract["lr_schedule"] = lr_schedule
+    if warmup_epochs > 0:
+        optimization_contract["warmup_epochs"] = warmup_epochs
+    if weight_decay > 0.0:
+        optimization_contract["weight_decay"] = float(weight_decay)
+    if weights_tuple != (1.0, 1.0, 1.0):
+        optimization_contract["block_loss_weights"] = list(weights_tuple)
     contract_hash = canonical_hash(optimization_contract)
     if resume:
         saved = _load_checkpoint(target, contract_hash, train_count)
@@ -401,6 +526,7 @@ def run_training(
             epoch=epoch,
             total_epochs=epochs,
             schedule=lr_schedule,
+            warmup_epochs=warmup_epochs,
         )
         for group in optimizer.param_groups:
             group["lr"] = epoch_lr
@@ -410,9 +536,10 @@ def run_training(
         while cursor < train_count:
             indices = permutation[cursor:cursor + batch_size]
             optimizer.zero_grad(set_to_none=True)
-            batch_loss = torch.stack([
-                _loss(model, train_frames[index], scale) for index in indices
-            ]).mean()
+            batch_items = [train_frames[index] for index in indices]
+            batch_loss = _batch_loss(
+                model, batch_items, scale, block_weights_tensor
+            )
             if not torch.isfinite(batch_loss):
                 raise ValueError(f"training loss is non-finite at epoch {epoch}")
             batch_loss.backward()
@@ -463,7 +590,9 @@ def run_training(
                 }, epoch=epoch, cursor=cursor, updates=updates)
         training_loss = accumulated_loss / train_count
         model.eval()
-        validation_loss = _mean_loss(model, dataset.partitions["validation"], scale)
+        validation_loss = _mean_loss(
+            model, val_frames, scale, block_weights_tensor, batch_size=batch_size
+        )
         if not math.isfinite(validation_loss):
             raise ValueError(f"validation loss is non-finite at epoch {epoch}")
         history.append({
@@ -514,6 +643,23 @@ def run_training(
         "training_frames_per_second": train_count * epochs / training_seconds,
         "peak_cuda_memory_bytes": peak_memory_bytes,
     }
+    optimization_meta: dict = {
+        "epochs": epochs, "learning_rate": float(learning_rate),
+        "optimizer": optimizer_name, "selection": "minimum_validation_loss",
+        "architecture": architecture,
+        "lr_schedule": lr_schedule,
+        "grad_clip": float(grad_clip) if grad_clip is not None else None,
+        "batch_size": batch_size, "shuffle": shuffle,
+        "checkpoint_every_updates": checkpoint_every,
+        "optimizer_updates": updates,
+        "ragged_batch_rule": "per_frame_forward_then_mean_loss",
+    }
+    if warmup_epochs > 0:
+        optimization_meta["warmup_epochs"] = warmup_epochs
+    if weight_decay > 0.0:
+        optimization_meta["weight_decay"] = float(weight_decay)
+    if weights_tuple != (1.0, 1.0, 1.0):
+        optimization_meta["block_loss_weights"] = list(weights_tuple)
     identity = {
         "code_commit": code_commit,
         "geometry_identity": dataset.geometry_identity,
@@ -528,17 +674,7 @@ def run_training(
             "floor": 1e-8,
             "quadrupole_offdiagonal_weight": 2,
         },
-        "optimization": {
-            "epochs": epochs, "learning_rate": float(learning_rate),
-            "optimizer": "Adam", "selection": "minimum_validation_loss",
-            "architecture": architecture,
-            "lr_schedule": lr_schedule,
-            "grad_clip": float(grad_clip) if grad_clip is not None else None,
-            "batch_size": batch_size, "shuffle": shuffle,
-            "checkpoint_every_updates": checkpoint_every,
-            "optimizer_updates": updates,
-            "ragged_batch_rule": "per_frame_forward_then_mean_loss",
-        },
+        "optimization": optimization_meta,
     }
     bundle_path = save_initial_state_bundle(
         model, target / "best", training_identity=identity,
@@ -548,19 +684,37 @@ def run_training(
         bundle_path, device=selected, expected_training_identity=identity,
     )
     with torch.no_grad():
-        reload_delta = max(
-            float((
-                model(item.frame.as_structure_input()).values
-                - reloaded.model(item.frame.as_structure_input()).values
-            ).abs().max().item())
-            for item in dataset.partitions["train"]
-        )
+        if hasattr(model, "forward_batch"):
+            reload_delta = 0.0
+            for start in range(0, len(train_frames), batch_size):
+                chunk = train_frames[start : start + batch_size]
+                sts = [item.frame.as_structure_input() for item in chunk]
+                left_out = model.forward_batch(sts)
+                right_out = reloaded.model.forward_batch(sts)
+                for left, right in zip(left_out, right_out, strict=True):
+                    reload_delta = max(
+                        reload_delta,
+                        float((left.values - right.values).abs().max().item()),
+                    )
+        else:
+            reload_delta = max(
+                float((
+                    model(item.frame.as_structure_input()).values
+                    - reloaded.model(item.frame.as_structure_input()).values
+                ).abs().max().item())
+                for item in train_frames
+            )
     if reload_delta > 1e-12:
         raise ValueError("reloaded initial-state model changed predictions")
+    partition_frames = {
+        "train": train_frames, "validation": val_frames, "test": test_frames,
+    }
     metrics = {
         partition: {
             **dataset.coverage[partition],
-            **_metrics(reloaded.model, dataset.partitions[partition]),
+            **_metrics(
+                reloaded.model, partition_frames[partition], batch_size=batch_size
+            ),
         }
         for partition in ("train", "validation", "test")
     }
@@ -609,14 +763,24 @@ def main() -> int:
     parser.add_argument("--radial-centers", type=int, default=16)
     parser.add_argument(
         "--architecture",
-        choices=("baseline-v1", "local-equivariant-v1"),
+        choices=("baseline-v1", "local-equivariant-v1", "local-equivariant-v2"),
         default="baseline-v1",
     )
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--cutoff", type=float, default=10.0)
+    parser.add_argument("--lr-channels", type=int, default=8)
     parser.add_argument("--grad-clip", type=float, default=None)
     parser.add_argument(
         "--lr-schedule", choices=("constant", "cosine"), default="constant"
+    )
+    parser.add_argument("--warmup-epochs", type=int, default=0)
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument(
+        "--block-loss-weights",
+        type=float,
+        nargs=3,
+        default=(1.0, 1.0, 1.0),
+        metavar=("W_Q", "W_DIP", "W_QUAD"),
     )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--no-shuffle", action="store_true")
@@ -634,8 +798,10 @@ def main() -> int:
         learning_rate=args.learning_rate, seed=args.seed,
         hidden_dim=args.hidden_dim, radial_centers=args.radial_centers,
         architecture=args.architecture, num_layers=args.num_layers,
-        cutoff=args.cutoff, grad_clip=args.grad_clip,
-        lr_schedule=args.lr_schedule,
+        cutoff=args.cutoff, lr_channels=args.lr_channels,
+        grad_clip=args.grad_clip, lr_schedule=args.lr_schedule,
+        warmup_epochs=args.warmup_epochs, weight_decay=args.weight_decay,
+        block_loss_weights=tuple(args.block_loss_weights),
         batch_size=args.batch_size, shuffle=not args.no_shuffle,
         checkpoint_every=args.checkpoint_every, resume=args.resume,
         stop_after_epoch=args.stop_after_epoch,
